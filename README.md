@@ -15,6 +15,7 @@ it never starts Claude Code or sends text to it without you clicking a command.
   comment threads (file and line for inline comments, "General" otherwise, replies nested).
 - Marks new PRs and new comments (text marker plus colour), shows an unread badge, and raises one summary
   notification per poll when the view is not visible.
+- Puts a **status dot** on every PR that needs you or is done (see _Status dots_).
 - **Open Claude Code Session** on a PR or comment: resumes the linked session as a new tab of the Claude Code
   extension when it is installed (otherwise in an integrated terminal named `Claude: PR #<id>` running
   `claude --resume <session-id>`), with the unresolved comments placed in Claude's input **without pressing
@@ -166,25 +167,131 @@ Claude Code resumes sessions per working directory, so the terminal starts in th
 If the session cannot be resumed, Claude exits and the extension tells you; use the continue fallback or
 link another session.
 
+## Status dots
+
+Each PR in the sidebar carries at most one dot. Colour is never the only signal: hover the PR and the first
+tooltip line reads `Red dot - 2 unread comments`, `Yellow dot - merge conflict`, `Green dot - you approved this PR`
+and so on, followed by `Also: ...` lines for reasons a stronger dot hid, and facts such as `You requested changes`
+or `Review status not loaded yet`. Screen readers get the title plus the reasons. Precedence is **red > yellow >
+green**; no dot means nothing applies. A status dot replaces the PR's own icon (a draft is named in the tooltip).
+
+| Dot            | PRs you review                                                                             | PRs you authored                                                                                                               |
+| -------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Red dot**    | Unread comments from other people. _Mark as read_ (or clicking the thread) clears it.      | The same: unread comments from co-workers.                                                                                     |
+| **Yellow dot** | The PR is new to you (not opened yet), or you have neither approved nor requested changes. | A merge conflict, or the PR is new to you (rare: your own PRs are marked read on first sight).                                 |
+| **Green dot**  | You approved and nothing is new.                                                           | Ready to merge: your merge-ready rule is met (see below), nobody requested changes, and the conflict state is known and clean. |
+| none           | You requested changes, or your review state is not known yet.                              | Nothing applies, a draft, or approvals or conflicts are not known yet (unknown is never shown as green).                       |
+
+Merge-ready (green on your own PR) is a rule you set yourself. It looks at approvals and conflicts only; it does
+not check builds, tasks or branch restrictions, so Bitbucket can still refuse the merge. The tooltip states the
+rule and what is missing, for example `Rule: 2 approvals incl. Rikai.Thoan` and
+`Waiting for: Rikai.Thoan, 1 more approval`. A PR is merge-ready when all of these hold:
+
+- at least `bitbucketPr.mergeReady.minApprovals` people approved (default `2`). It is a **total**: it counts
+  everyone who approved except you and the PR author, **including** the required approvers;
+- every person in `bitbucketPr.mergeReady.requiredApprovers` approved (default `["Rikai.Thoan"]`). An entry
+  matches an approver's nickname, display name, Atlassian account id or uuid, ignoring case; blanks and duplicates
+  are ignored. Bitbucket shows the display name in its UI; if a name does not match, pick the person with the
+  command below or copy the nickname from their profile. The tooltip says `No participant matches: X` when
+  nobody on the PR matches a name you are waiting for;
+- (per-repository rules only) at least one of the people in `anyOf` approved;
+- nobody requested changes, the conflict state is known and clean, and the PR is not a draft.
+
+If `minApprovals` is lower than the number of people you name, the number of people is used. A rule that asks for
+nothing, a deprecated setting, an invalid per-repository entry or yourself as a required approver is reported as
+one warning row at the top of the sidebar ("Merge-ready rule needs attention"); click it to fix the rule. These
+rule settings live in your user settings; a workspace cannot change them.
+
+**Set it from a picker.** Run **Bitbucket PR: Configure Merge-Ready Rules** (`bitbucket-pr.configureMergeRules`; command palette, the sidebar's `...`
+menu, or the **change rule** link at the end of a PR's tooltip). It asks how many approvals, then lets you tick
+who must approve from the people already seen on your pull requests' participants (display name and nickname),
+or type a name, and writes your user settings. Nothing is sent to Bitbucket. People appear once a poll has
+looked the PRs up, so right after startup the list may be short.
+
+**Per repository.** `bitbucketPr.mergeReady.rules` is a list; the first entry whose `repo` matches wins
+(`*` matches any characters except `/`, `?` one character, case-insensitive), repositories matching none use
+the global values:
+
+```json
+"bitbucketPr.mergeReady.rules": [
+  { "repo": "acme/payments", "minApprovals": 3, "requiredApprovers": ["Rikai.Thoan"], "anyOf": ["Ann Lee", "Bo"] },
+  { "repo": "acme/*", "minApprovals": 1, "requiredApprovers": [] },
+  { "repo": "sandbox/*", "minApprovals": 0, "requiredApprovers": [] }
+]
+```
+
+Omitted `minApprovals` and `requiredApprovers` inherit the global value; `anyOf` ("at least one of these must
+have approved", counted in the total) defaults to none; an entry that asks for nothing (the last one) turns
+merge-ready off for its repositories.
+
+**Migration from `minOtherApprovals`.** Earlier builds counted approvals from people _beyond_ the required ones.
+`bitbucketPr.mergeReady.minOtherApprovals` is deprecated and only read while `minApprovals` is not set: the total
+is then `required approvers + minOtherApprovals`, which behaves exactly as before (default `1 + 1 = 2`).
+Running **Configure Merge-Ready Rules** sets `minApprovals` and removes your old `minOtherApprovals`.
+
+**Notification.** When a PR you authored becomes merge-ready you get one toast, `PR #12 Title is ready to merge`,
+with **Open in browser** and **Dismiss** (several at once share one toast with **Show**). It is shown once per
+PR: it fires only when the PR was judged _not_ ready before, is remembered across restarts, and re-arms as soon as
+the PR stops being ready (changes requested, approvals reset by a new commit, a conflict, a draft). PRs that are
+already ready when the extension first sees them are not announced, and a failed refresh never announces or
+re-arms. Turn it off with `bitbucketPr.mergeReady.notify`; `bitbucketPr.notifications` set to `off` or
+`commentsOnly` also silences it. Unread comments do not suppress the toast. There is no merge button: nothing is
+ever written to Bitbucket.
+
+- `bitbucketPr.mergeReady.requiredOnlyWhenReviewer` (default off), `bitbucketPr.mergeReady.enabled` (default on).
+- `bitbucketPr.statusDots.enabled` (default on) turns every dot off and stops the requests below;
+  `bitbucketPr.statusDots.style` = `shape` uses a different glyph per colour for colour blindness. The colours are
+  the theme colours `bitbucketPr.statusDot.red|yellow|green` (default: the charts palette), so you can override
+  them in `workbench.colorCustomizations`.
+
+Where the data comes from, and what it costs (all read-only `GET`, same `read:pullrequest:bitbucket` scope):
+
+- **Approvals** live in `participants[]` of the single-PR response (`GET .../pullrequests/{id}`), which list
+  responses omit. One request per PR you review (and, with the merge-ready rule on, per PR you authored) is made
+  at most every `bitbucketPr.statusDots.reviewRefreshMinutes` / `bitbucketPr.mergeReady.refreshMinutes` (default
+  10 minutes) and when the PR's update time changes, at most 25 per poll. It also reuses the lookup that finds your reviewer
+  role. Whether approving in the browser changes the PR's update time is **not verified**, so an approval can take
+  up to that interval to show; **Refresh**, revealing the sidebar, or returning to the window after 5 minutes asks again (answers
+  younger than 2 minutes are kept except on **Refresh**).
+- **Conflicts** (your own PRs only) come from `GET .../pullrequests/{id}/mergeability/checks`: the
+  `git_mergeability_check` entry with status FAILED and reason `conflicts` means conflict, PASSED and `clean`
+  means no conflict, anything else (UNKNOWN, missing, an error, a 403/429/5xx) means unknown. At most 15 per poll,
+  refreshed on the merge interval. A conflict can appear when the target branch moves without your PR changing,
+  so it is only as current as that interval. The endpoint is documented in Bitbucket's API reference but has not
+  been run against a live account; if it is unavailable your PRs simply never turn yellow-for-conflict or green.
+- If a refresh fails the earlier answer is kept for up to three intervals, then becomes unknown (no green).
+- Worst case, N reviewed and M authored PRs cost about `N * 6 + M * 12` requests per hour at the defaults.
+
 ## Settings
 
-| Setting                                   | Default                 | Notes                                                                                                      |
-| ----------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `bitbucketPr.repositories`                | `[]`                    | `workspace/repo_slug` entries. Ignored from workspace settings in untrusted workspaces.                    |
-| `bitbucketPr.discovery.mode`              | `both`                  | `explicit`, `auto`, `both`. See _Finding all my pull requests_. Untrusted workspaces cannot set it.        |
-| `bitbucketPr.discovery.includeWorkspaces` | `[]`                    | Workspace slugs to query; empty means all of yours. Untrusted workspaces cannot set it.                    |
-| `bitbucketPr.discovery.excludeWorkspaces` | `[]`                    | Workspace slugs never queried; wins over include. Untrusted workspaces cannot set it.                      |
-| `bitbucketPr.discovery.repoListTtlHours`  | `24`                    | Cache lifetime of the workspace list (1 to 168). Rescan refreshes it at once.                              |
-| `bitbucketPr.pollIntervalSeconds`         | `120`                   | Minimum 30. A warning appears when interval and repository count would use most of the hourly API budget.  |
-| `bitbucketPr.notifications`               | `all`                   | `all`, `prsOnly`, `commentsOnly`, `off`. One aggregated toast per poll.                                    |
-| `bitbucketPr.hideResolved`                | `true`                  | Resolved threads stay visible while they hold an unread reply.                                             |
-| `bitbucketPr.includeRoles`                | `["author","reviewer"]` | Which PRs to show.                                                                                         |
-| `bitbucketPr.claude.command`              | `claude`                | Program name or path only (machine-scoped). Started directly, without a shell.                             |
-| `bitbucketPr.claude.openIn`               | `auto`                  | `auto`, `extension`, `terminal` (machine-scoped). See _Where the session opens_.                           |
-| `bitbucketPr.claude.seedMode`             | `terminalText`          | `terminalText`, `argument`, `clipboard`, `none`. In the extension tab: text in the input box or clipboard. |
-| `bitbucketPr.claude.seedMaxChars`         | `20000`                 | Whole threads are dropped beyond the cap, with a note.                                                     |
-| `bitbucketPr.claude.seedDelayMs`          | `3000`                  | Wait before typing the seed text so Claude's input is ready.                                               |
-| `bitbucketPr.claude.sessionListLimit`     | `200`                   | Newest local sessions the link picker reads (10 to 2000).                                                  |
+| Setting                                           | Default                 | Notes                                                                                                      |
+| ------------------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `bitbucketPr.repositories`                        | `[]`                    | `workspace/repo_slug` entries. Ignored from workspace settings in untrusted workspaces.                    |
+| `bitbucketPr.discovery.mode`                      | `both`                  | `explicit`, `auto`, `both`. See _Finding all my pull requests_. Untrusted workspaces cannot set it.        |
+| `bitbucketPr.discovery.includeWorkspaces`         | `[]`                    | Workspace slugs to query; empty means all of yours. Untrusted workspaces cannot set it.                    |
+| `bitbucketPr.discovery.excludeWorkspaces`         | `[]`                    | Workspace slugs never queried; wins over include. Untrusted workspaces cannot set it.                      |
+| `bitbucketPr.discovery.repoListTtlHours`          | `24`                    | Cache lifetime of the workspace list (1 to 168). Rescan refreshes it at once.                              |
+| `bitbucketPr.pollIntervalSeconds`                 | `120`                   | Minimum 30. A warning appears when interval and repository count would use most of the hourly API budget.  |
+| `bitbucketPr.notifications`                       | `all`                   | `all`, `prsOnly`, `commentsOnly`, `off`. One aggregated toast per poll.                                    |
+| `bitbucketPr.hideResolved`                        | `true`                  | Resolved threads stay visible while they hold an unread reply.                                             |
+| `bitbucketPr.includeRoles`                        | `["author","reviewer"]` | Which PRs to show.                                                                                         |
+| `bitbucketPr.statusDots.enabled`                  | `true`                  | Status dots and the requests they need. See _Status dots_.                                                 |
+| `bitbucketPr.statusDots.style`                    | `dot`                   | `dot` or `shape` (a glyph per colour).                                                                     |
+| `bitbucketPr.statusDots.reviewRefreshMinutes`     | `10`                    | Minimum 2. How often your approval on reviewed PRs is checked.                                             |
+| `bitbucketPr.mergeReady.enabled`                  | `true`                  | Green dot and notification for your own PRs that are ready to merge.                                       |
+| `bitbucketPr.mergeReady.minApprovals`             | `2`                     | User settings only. TOTAL approvals (0 to 20), required approvers included; author and you not counted.    |
+| `bitbucketPr.mergeReady.requiredApprovers`        | `["Rikai.Thoan"]`       | User settings only. Nickname, display name, account id or uuid, case-insensitive. All must have approved.  |
+| `bitbucketPr.mergeReady.rules`                    | `[]`                    | User settings only. Per-repository `{repo, minApprovals, requiredApprovers, anyOf}`; first match wins.     |
+| `bitbucketPr.mergeReady.notify`                   | `true`                  | One toast when a PR you authored becomes merge-ready. Needs `notifications` = `all` or `prsOnly`.          |
+| `bitbucketPr.mergeReady.minOtherApprovals`        | `1`                     | Deprecated: read only while `minApprovals` is unset, as `required approvers + this`.                       |
+| `bitbucketPr.mergeReady.requiredOnlyWhenReviewer` | `false`                 | A required approver who is not a reviewer of that PR is then not required.                                 |
+| `bitbucketPr.mergeReady.refreshMinutes`           | `10`                    | Minimum 2. How often approvals and conflicts of your own PRs are checked.                                  |
+| `bitbucketPr.claude.command`                      | `claude`                | Program name or path only (machine-scoped). Started directly, without a shell.                             |
+| `bitbucketPr.claude.openIn`                       | `auto`                  | `auto`, `extension`, `terminal` (machine-scoped). See _Where the session opens_.                           |
+| `bitbucketPr.claude.seedMode`                     | `terminalText`          | `terminalText`, `argument`, `clipboard`, `none`. In the extension tab: text in the input box or clipboard. |
+| `bitbucketPr.claude.seedMaxChars`                 | `20000`                 | Whole threads are dropped beyond the cap, with a note.                                                     |
+| `bitbucketPr.claude.seedDelayMs`                  | `3000`                  | Wait before typing the seed text so Claude's input is ready.                                               |
+| `bitbucketPr.claude.sessionListLimit`             | `200`                   | Newest local sessions the link picker reads (10 to 2000).                                                  |
 
 Credentials are never settings.
 
@@ -224,6 +331,10 @@ Credentials are never settings.
   responses really omit `reviewers`, whether the workspace endpoint accepts the URL-encoded uuid and
   `pagelen=50`, and which rate-limit bucket `/user` and `/workspaces` calls count against. See
   `docs/design/spikes.md` (S7 to S12).
+- Status dots (see _Status dots_): approvals, `participants` on the single-PR response and the
+  `mergeability/checks` conflict signal follow Bitbucket's API documentation and mocked tests only; whether
+  approving changes a PR's update time, and how the checks behave with API tokens, are unverified. The
+  poll-interval warning does not count the extra dot requests.
 - The poll-interval warning counts listed repositories only, not workspaces.
 - After a restart, comments are refetched once per watched PR (the snapshot is not persisted), without
   re-notifying.

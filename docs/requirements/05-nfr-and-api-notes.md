@@ -221,7 +221,36 @@ All read-only; no write scope is added (NFR-S2 holds).
 | NFR-D6 | Logs record counts only (workspaces, repos, requests/hour, sweep progress). Repo names may appear (they are identifiers, not content); never PR titles/comments. |
 | NFR-D7 | Behavior when the repo cap (`maxRepositories`, default 300) is hit is explicit (warning node + one notification), never silent truncation. |
 
+## 8. PR status dots: approvals, conflicts, merge-ready (added 2026-12-01)
+
+Requirement: [US-071..US-087](02-user-stories.md). Verification: swagger.json read in 100 KB segments via a summarizing fetch on 2026-12-01 (quotes are the tool's paraphrase of the spec, so re-check names on the live spec before coding); web search for community material. Everything not in the spec is `UNVERIFIED:`.
+
+### 8.1 Verified in swagger.json
+| Fact | Detail |
+|------|--------|
+| `participant` schema | "Object describing a user's role on resources like commits or pull requests." Props: `user` (account), `role` enum PARTICIPANT / REVIEWER, `approved` boolean, `state` enum `approved` / `changes_requested` / null, `participated_on` (for approvers the approval time; for others the last comment time or null). |
+| `pullrequest.participants` | Collaborators = explicit reviewers, plus non-reviewers who commented, plus non-reviewers who approved. "For performance reasons, the API only returns this list when an API requests a pull request by id." So approval state is NOT in the list payload (ties to R-1/S7). `pullrequest.reviewers` holds accounts only (no approval flag). |
+| `pullrequest.updated_on` | "The ISO8601 timestamp the request was last updated." Which actions bump it is not stated (approve, unapprove, request-changes, new comment, destination change). |
+| Approve / unapprove | `POST` and `DELETE .../pullrequests/{id}/approve` (write scope `write:pullrequest:bitbucket`). Request changes: `POST`/`DELETE .../pullrequests/{id}/request-changes`, response is the `participant` object. Not used in this feature (read-only). |
+| Conflicts | `GET /repositories/{workspace}/{repo_slug}/pullrequests/{id}/conflicts`, summary "Get file conflicts for a pull request", scope `read:pullrequest:bitbucket`, only response in the spec is a 302 redirect (to the repository file-conflicts resource for the PR revspec). `paginated_file_conflicts`: `values[]` of `file_conflict` `{type, path, scenario, message}`, `scenario` enum includes content, binary, delete_modify, modify_delete, rename, directory_file, unknown; `pagelen` default 10, max 100. |
+| Diffstat | `GET .../pullrequests/{id}/diffstat` (302 redirect to repository diffstat). `status` enum documented as added / removed / modified / renamed only (no conflict value). |
+| Merge | `POST .../pullrequests/{id}/merge`: scope includes `write:pullrequest:bitbucket`; responses 200 (pullrequest), 202 (merge queue, poll via Location), 400, 409, 555. Out of scope (Won't). |
+| Branch restriction kinds | push, delete, force, restrict_merges, require_tasks_to_be_completed, require_approvals_to_merge, require_review_group_approvals_to_merge, require_default_reviewer_approvals_to_merge, require_no_changes_requested, require_passing_builds_to_merge, require_commits_behind, reset_pullrequest_approvals_on_change, smart_reset_pullrequest_approvals, reset_pullrequest_changes_requested_on_change, require_all_dependencies_merged, enforce_merge_checks, allow_auto_merge_when_builds_pass, require_all_comments_resolved. Merge-check kinds also appear (`minimum_approvals`, `minimum_successful_builds`, `resolved_tasks`). |
+
+### 8.2 UNVERIFIED (spike S14 / S15 in 04)
+- Does approve / unapprove / request-changes change PR `updated_on`? No official statement found (docs and community searched). Design assumes NO (US-075, US-084 use interval refresh).
+- Does the `fields=+values.participants` partial response return participants on the PR list? Only by-id is documented. Cost implication: one `GET .../pullrequests/{id}` per reviewer PR (and per authored PR for merge-ready) per refresh.
+- `/conflicts`: meaning of an empty list (clean vs not computed), pending/async behavior, whether the 302 is followed with an API token, whether it counts against the 1,000/h bucket, and whether conflicts change when only the destination branch moves.
+- The removal of the `merge` query parameter from diff/diffstat (reported 2026-09-04 in an Atlassian community deprecation notice; the page body could not be fetched, only its title and search snippets). Older community posts mention undocumented diffstat statuses ("merge conflict", "rename conflict", "local deleted", "remote deleted"); do not rely on them. No `mergeable` flag was found in the `pullrequest` schema (not exhaustively checked). A community answer states Cloud exposes no public merge-check status endpoint; POSTing to `/merge` as a probe is unsafe (it would merge).
+- Branch-restriction reads (`/branch-restrictions`) permissions for non-admins, build status shape (`GET .../pullrequests/{id}/statuses` was not checked in the spec), whether authors can approve their own PR (UI normally hides the button), and how approval resets appear in the payload (Atlassian issue BCLOUD-13446 title suggests REST lag; status unknown).
+- Account fields: `nickname`, `display_name`, `account_id`, `uuid` are expected on `account` objects; confirm which are present on `participants[].user` for API-token callers (privacy settings can hide fields).
+
+### 8.3 Cost model for the dots
+Reviewer PRs: R_rev x (60 / reviewRefreshMinutes) GETs/h. Authored PRs: A x 2 x (60 / mergeReady.refreshMinutes) (participants + conflicts) per hour. Example: 8 reviewer PRs at 10 min = 48/h; 5 authored at 10 min = 60/h; together about 110/h, inside the 600/h budget of section 7.5 but it must be counted in `Cm` and yield to authored/hot/comment work. Change hints, view reveal and focus refresh add a few more.
+
 ## Sources
+- Pull request participants / merge / conflicts reference (swagger above); Atlassian community notice on the merge parameter removal: https://community.atlassian.com/forums/Bitbucket-articles/Deprecation-Notice-Removal-of-the-merge-parameter-from-Bitbucket/ba-p/3244556
+- Community thread on checking PR conflicts: https://community.atlassian.com/forums/discussion/2361098/bitbucket-cloud-check-if-a-pull-request-has-conflicts
 - Bitbucket Cloud OpenAPI spec: https://api.bitbucket.org/swagger.json
 - API request limits: https://support.atlassian.com/bitbucket-cloud/docs/api-request-limits/
 - Rate limit troubleshooting: https://support.atlassian.com/bitbucket-cloud/kb/bitbucket-cloud-rate-limit-troubleshooting/

@@ -143,6 +143,23 @@ export class StateStore {
     return activity;
   }
 
+  getMergeReadyMark(key: string): string[] | undefined {
+    return this.state.prs[key]?.mergeReady;
+  }
+
+  /** Remembers the merge-ready judgement of a tracked PR; ignored for PRs the state does not know. */
+  setMergeReadyMark(key: string, mark: string[] | undefined): void {
+    const pr = this.state.prs[key];
+    if (pr && JSON.stringify(pr.mergeReady) !== JSON.stringify(mark)) {
+      if (mark === undefined) {
+        delete pr.mergeReady;
+      } else {
+        pr.mergeReady = mark;
+      }
+      this.dirty = true;
+    }
+  }
+
   isPrUnread(key: string): boolean {
     return this.state.prs[key]?.read === false;
   }

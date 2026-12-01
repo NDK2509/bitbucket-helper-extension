@@ -1,6 +1,8 @@
+import type { ConflictState } from './review';
 import type {
   BitbucketUser,
   InlineAnchor,
+  Participant,
   PullRequest,
   PullRequestComment,
   RepoRef,
@@ -38,14 +40,34 @@ export function mapUser(value: unknown): BitbucketUser | undefined {
     return undefined;
   }
   const accountId = str(value.account_id);
+  const nickname = str(value.nickname);
   const uuid = str(value.uuid) ?? accountId;
   if (!uuid) {
     return undefined;
   }
   return {
     uuid,
-    displayName: str(value.display_name) ?? str(value.nickname) ?? 'Unknown user',
+    displayName: str(value.display_name) ?? nickname ?? 'Unknown user',
+    ...(nickname ? { nickname } : {}),
     ...(accountId ? { accountId } : {}),
+  };
+}
+
+/** One `participants[]` item (`user`, `approved`, `state`); undefined without a usable user. */
+function mapParticipant(value: unknown): Participant | undefined {
+  if (!isObject(value)) {
+    return undefined;
+  }
+  const user = mapUser(value.user);
+  if (!user) {
+    return undefined;
+  }
+  const state = str(value.state);
+  return {
+    user,
+    approved: value.approved === true || state === 'approved',
+    changesRequested: state === 'changes_requested',
+    isReviewer: value.role === 'REVIEWER',
   };
 }
 
@@ -68,6 +90,9 @@ export function mapPullRequest(value: unknown): PullRequest | undefined {
   const reviewers = Array.isArray(value.reviewers)
     ? value.reviewers.map(mapUser).filter((u): u is BitbucketUser => u !== undefined)
     : undefined;
+  const participants = Array.isArray(value.participants)
+    ? value.participants.map(mapParticipant).filter((p): p is Participant => p !== undefined)
+    : undefined;
   const author = mapUser(value.author);
   const destinationRepo = parseFullName(nested(value, 'destination', 'repository', 'full_name'));
   return {
@@ -79,6 +104,7 @@ export function mapPullRequest(value: unknown): PullRequest | undefined {
     draft: value.draft === true,
     ...(author ? { author } : {}),
     ...(reviewers ? { reviewers } : {}),
+    ...(participants ? { participants } : {}),
     ...(destinationRepo ? { destinationRepo } : {}),
     sourceBranch: str(nested(value, 'source', 'branch', 'name')) ?? '',
     destinationBranch: str(nested(value, 'destination', 'branch', 'name')) ?? '',
@@ -88,6 +114,26 @@ export function mapPullRequest(value: unknown): PullRequest | undefined {
     updatedOn,
     ...optionalHtmlUrl(value),
   };
+}
+
+/**
+ * Git conflict state from `GET .../pullrequests/{id}/mergeability/checks`: the
+ * `git_mergeability_check` entry with `status` FAILED + `reason` "conflicts", or PASSED +
+ * "clean". Anything else (no such check, UNKNOWN, PENDING, SKIPPED, `merge_impossible`)
+ * is undefined: the swagger says UNKNOWN "doesn't imply the pull request is conflict-free".
+ */
+export function mapConflictState(value: unknown): ConflictState | undefined {
+  const values = nested(value, 'values');
+  const check = Array.isArray(values)
+    ? values.find((v) => isObject(v) && v.type === 'git_mergeability_check')
+    : undefined;
+  if (!isObject(check)) {
+    return undefined;
+  }
+  if (check.status === 'FAILED' && check.reason === 'conflicts') {
+    return 'conflicts';
+  }
+  return check.status === 'PASSED' && check.reason === 'clean' ? 'clean' : undefined;
 }
 
 /** `workspace/repo_slug` -> parts; undefined for anything else. */

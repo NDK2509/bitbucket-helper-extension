@@ -11,6 +11,7 @@ Status: draft v1 (BA) - 2026-11-30. Stories are in [02-user-stories](02-user-sto
 | P1.1 | MVP polish | Should stories: US-009, 015, 016, 017, 024, 033 | Quieter, filterable, fallback launch |
 | **P1.2** | Auto-discovery of all relevant PRs (epic E7, added 2026-11-30) | US-047..055 (Must), 056/057/062/063 (Should), 058..061 (Could) | PRs I authored/review found across all my workspaces without listing repos; see sections 3 (spikes S7-S12) and 3a (build order) |
 | **P1.3** | Claude session picker (added 2026-11-30): "Link to Claude session" button + QuickPick of all local sessions | US-064..070 (Must; "Link and open" Should); supersedes US-025 | Link a PR to its session in two clicks; see section 3b |
+| **P1.4** | PR status dots (added 2026-12-01): green / red / yellow on PR nodes, incl. authored-PR rules (co-worker comments, conflicts, merge-ready) | US-071..076, 080..084, 088, 091, 092 (Must); 077, 078, 085, 089, 090 (Should); 079, 086 (Could); 087 reduced to "Won't: Merge button" | At-a-glance "where am I needed / what can I merge"; configurable merge-ready rule + toast (clarification 2026-12-01); see sections 3c (spikes S13-S15), 3d (build order) and 3e (configurable rule) |
 | P2 | Act on comments | US-040..042 (reply, resolve, inline Comments API) | Close the loop in the editor, with confirmation |
 | P3 | Auto-fix | US-043 | Diff preview + apply on approval |
 | P4 | AI review of others' PRs | US-044 | Optional, user-triggered |
@@ -107,6 +108,51 @@ Independent of E7 (no Bitbucket calls); depends only on the shipped US-020 link 
 
 MVP slice of P1.3 = steps 1-5. Acceptance (headline): with at least two local sessions, I click the link button on a PR, see the session whose branch equals the PR source branch first, select it, and the PR node shows it as linked; with no sessions I can still paste an ID; session content never appears in logs.
 
+## 3c. P1.4 spikes (PR status dots; record in `docs/design/spikes.md`)
+
+| ID | Question | Resolves | Gate |
+|----|----------|----------|------|
+| S13 | On a real PR where I am reviewer: does `GET .../pullrequests/{id}` return `participants` with my `approved`/`state`? Does the list endpoint with `fields=+values.participants` return them? Approve, unapprove and request-changes in the browser: does PR `updated_on` change each time (compare before/after)? Which `account` fields (`nickname`, `display_name`, `account_id`, `uuid`) are present on `participants[].user`? | Q-56, US-075, 05 section 8 | Blocks US-072/US-074 review-state and US-081 data source (not the red dot) |
+| S14 | `GET .../pullrequests/{id}/conflicts` on a conflicted PR and a clean PR: redirect handling with API-token auth, response body, meaning of empty `values`, latency, rate-limit bucket. Does it change when only the destination branch moves (PR `updated_on` unchanged)? With "reset approvals on change" enabled, how soon does `participants` reflect a reset? Is the extra scope needed? | Q-70, Q-74, Q-75, US-083, US-084 | Blocks US-083 |
+| S15 | `GET .../branch-restrictions` as a non-admin (403?), shape of the approvals / builds restrictions, `GET .../pullrequests/{id}/statuses` shape. | Q-73, US-086 | Could only |
+
+If S13 or S14 contradicts a story (for example no usable conflict endpoint), route back to `ba`; do not silently change scope.
+
+## 3d. P1.4 build order for `senior-dev` (PR status dots)
+
+Same rules as section 4 (one story at a time; lint + build + tests green; one report per task in `docs/dev-reports/`; read-only toward Bitbucket; no commit/push unless asked). The developer is already implementing with the defaults recorded in 02 (section "PR status dots") and 03 (Q-51..Q-75); steps 1-3 match that work, steps 4-6 are the data-heavy parts.
+
+| # | Story | Depends on | Done when (headline) |
+|---|-------|-----------|----------------------|
+| 0 | Spikes S13 and S14 (as far as credentials allow) | - | Facts in `docs/design/spikes.md` |
+| 1 | US-071 + US-076: pure `computeDotState`, tree rendering, tooltip text `<Color> dot - <reason>`, `accessibilityInformation`, theme colors | existing unread model (US-012) | Truth-table tests; dot coexists with link/draft icons |
+| 2 | US-073 red (unread comments by others; authored and reviewer PRs) and US-074 yellow for the new flag | 1 | Mark-as-read clears; no extra requests |
+| 3 | US-077 settings `statusDots.enabled`/`style` (Should) and US-079 badge mode (Could) | 1 | Manifest test |
+| 4 | US-075 review state fetch: participants by id for reviewer PRs, refresh triggers, failure -> `unknown`, governor priority; then US-072 green and review-based yellow | 1, S13 | Fake-timer tests; unknown never shows green |
+| 5 | US-083 conflict check (`/conflicts`, redirect to same host only, `unknown` on any error) + US-084 refresh/cost for authored PRs | 1, S14 | Yellow on a conflicted authored PR; no dot for reviewer PRs |
+| 6 | US-082 + US-081 + US-080: `isMergeReady`, settings `mergeReady.*`, green for authored PRs, conflict overrides green, red overrides both | 4, 5 | Fixture tests per US-082; tooltip says what is missing |
+| 7 | US-085 changes-requested blocks green; US-078 edge states (Should) | 6 | Tests |
+| 8 | Acceptance pass for US-071..087 on a real account, README paragraph (what each dot means, scopes, refresh latency, "approvals made in the browser can take up to N minutes"), dev report with evidence | all | Evidence table incl. extra requests/hour measured |
+| 9 | Configurable merge-ready rule, toast, per-repo rules, guided command: see section 3e (US-088..US-092; the former Could "US-087 toast" is now Must as US-091) | 6 | See 3e |
+| later | Could: US-086 (after S15) | 8 | - |
+
+MVP slice of P1.4 = steps 1-2 (red + new-yellow, no new API calls) then 4-6 (needs S13/S14). Acceptance (headline): a co-worker's new comment makes my PR red until marked read; a PR I review and have not approved is yellow and turns green after I approve in the browser (within the refresh interval or on manual refresh); my authored PR with a conflict is yellow even when approved; my authored PR approved by Rikai.Thoan and one other, with no conflict, no unread comment and no change request, is green; every dot has its text equivalent in the tooltip; request count stays inside the budget.
+
+## 3e. P1.4 addendum: configurable merge-ready rule (clarification 2026-12-01)
+
+Read first: 02 section "Configurable merge-ready rule" (US-088..US-092), 03 block with Q-76..Q-86. The developer is already building most of this in parallel; the table is the expected order and acceptance, and doubles as a review checklist. It reuses the participants/conflict data of steps 4-6 in 3d (no new API calls, no new scopes).
+
+| # | Story | Depends on | Done when (headline) |
+|---|-------|-----------|----------------------|
+| 1 | US-088 `minApprovals` + `requiredApprovers` in `config/parse.ts` and a pure `isMergeReady` with the edge table; tooltip progress text ("Approvals 1 of 2; waiting for ...") | 3d step 6 | Edge-table tests green; author never counted; required approvers counted; rule with no condition = disabled |
+| 2 | US-092 deprecate `minOtherApprovals` (manifest `deprecationMessage`, fallback formula, precedence of the new key) | 1 | Migration fixture table; manifest test |
+| 3 | US-091 transition detection + de-duplicated toast (`globalState` keys PR + approver set, baseline pass, unknown handling, pruning) | 1 | First run silent; same set never repeats; changed set notifies; aggregated toast with Show / Open in Bitbucket |
+| 4 | US-089 per-repo `rules` (`resolveMergeReadyRule`, glob, inheritance, malformed entries skipped, user scope only) | 1 | Resolution fixtures; tooltip names rule origin |
+| 5 | US-090 guided command "Configure Merge-Ready Rules" (QuickPick/InputBox flow, validation, confirmation summary, writes user settings only) | 1, 4 | Cancel writes nothing; warning when `minApprovals` < number of required approvers |
+| 6 | Acceptance pass: with `minApprovals` 2 and `requiredApprovers` ["Rikai.Thoan"] my authored PR turns green and one toast appears when Rikai.Thoan and one other approved (no conflict, no unread comment); changing to 3 turns it off; a repo override of 1 turns it on for that repo only; restart and re-poll show no second toast; README paragraph (settings, per-repo rules, toast rules); dev report | all | Evidence table |
+
+MVP slice of this addendum = steps 1-3 (rule, deprecation, toast). Steps 4-5 are Should and can ship one iteration later. Open questions that may still change behavior: Q-76 (any-of), Q-78 (re-arm after reset), Q-80 (precedence), Q-85 (reviewer-side notification).
+
 ## 4. Developer brief - what to read and how to report
 
 1. Read in order: `AGENTS.md`, 01-vision, 02-user-stories (MVP Must stories), 05-nfr-and-api-notes, 03-open-questions (use the stated ASSUMPTION defaults unless the user answered otherwise; the top questions are listed at the head of that file).
@@ -132,6 +178,14 @@ MVP slice of P1.3 = steps 1-5. Acceptance (headline): with at least two local se
 | Cross-workspace endpoints were removed (2025-02-20 user PRs; EOL 2026-04-14 for repo/workspace lists) | Designs relying on them fail | Only workspace-scoped endpoints used (05 section 7.1) |
 | Extra token scopes | Existing tokens get 403 in auto mode | US-055 degradation and README |
 | Session store is not a public contract; files can be huge | Picker empty/slow after a Claude update; extension host stalls | Bounded reads, concurrency + caps, silent degradation, manual ID always present (US-068/070, Q-42/45) |
+| My approval state is only in `participants`, returned by PR-by-id (not the list) | Yellow/green need one extra GET per reviewer and authored PR per refresh; stale if approve does not bump `updated_on` | Interval + focus + manual refresh, budget counted in `Cm`, `unknown` never shows green (US-075, spike S13) |
+| Conflict detection endpoint semantics unverified; old diffstat-merge approach being removed | No or wrong yellow-conflict dot | Use `/conflicts`, `unknown` on any error, spike S14, never probe with `POST /merge` (US-083) |
+| Green "merge-ready" is the user's rule, not Bitbucket's (branch rules, builds, tasks) | User merges and Bitbucket refuses | Tooltip states the basis; US-086 optional; no Merge button (US-087 Won't) |
+| Personal name as a shipped default (`requiredApprovers`) and name matching ambiguity | Wrong or leaked defaults; no match | Default `[]` for published builds, match on nickname/display name/account id/uuid, not-found notice (US-082, Q-65) |
+| Merge-ready toast spam or silence (first run, rule edits, approval resets, `unknown` flaps) | Annoying or missed notifications | Dedup key PR + approver set, baseline pass on first run and on rule change, `unknown` never notifies (US-091); re-arm after reset is Q-78 |
+| Misconfigured rule (min below required count, empty rule, bad glob, name that never matches) | Green never or always shown | Validation with one-time warnings, guided command with warnings, tooltip shows the rule origin and what is missing (US-088..090) |
+| Deprecated `minOtherApprovals` meaning differs from `minApprovals` (others vs total) | Silent change of behavior | Fallback formula value + required count, deprecation message, migration notice (US-092) |
+| Dots rely on color; red/green confusion | Inaccessible | Text in tooltip and screen-reader label (Must), shape style and overridable colors (Should), US-076/077 |
 | Session titles contain sensitive or hostile text | Leak in logs, markdown/command injection in UI | Never logged or persisted; plain-text rendering test (US-070) |
 
 ## 6. Out of scope for the MVP (restated)

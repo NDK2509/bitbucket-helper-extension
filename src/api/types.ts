@@ -19,8 +19,21 @@ export interface WorkspaceRef {
 export interface BitbucketUser {
   uuid: string;
   displayName: string;
+  /** Bitbucket `nickname`, when the payload has one (not in the swagger schema; seen in live payloads). */
+  nickname?: string;
   /** Atlassian account id, when the payload has one; fallback for matching users. */
   accountId?: string;
+}
+
+/** One entry of a PR's `participants[]`: a reviewer, or someone who commented or approved. */
+export interface Participant {
+  user: BitbucketUser;
+  /** `approved === true` or `state === "approved"`. */
+  approved: boolean;
+  /** `state === "changes_requested"`. */
+  changesRequested: boolean;
+  /** `role === "REVIEWER"` (the other role is PARTICIPANT: commented or approved without being asked). */
+  isReviewer: boolean;
 }
 
 export interface PullRequest {
@@ -37,6 +50,11 @@ export interface PullRequest {
    * missing value in a list response must not be read as "no reviewers".
    */
   reviewers?: BitbucketUser[];
+  /**
+   * Like `reviewers`: only `GET .../pullrequests/{id}` documents it, so undefined (or an
+   * empty list) in a list response means "unknown", never "nobody approved".
+   */
+  participants?: Participant[];
   /** Repository the PR targets, from `destination.repository.full_name`. */
   destinationRepo?: RepoRef;
   sourceBranch: string;

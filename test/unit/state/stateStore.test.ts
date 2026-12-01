@@ -222,3 +222,38 @@ describe('pruning', () => {
     expect(store.getPr('ws/repo#2')).toBeDefined();
   });
 });
+
+describe('StateStore merge-ready marks', () => {
+  it('remembers a mark per tracked PR across a restart, and ignores unknown PRs', async () => {
+    store.recordPoll(REPO, [observed('ws/repo#1')], NOW);
+    expect(store.getMergeReadyMark('ws/repo#1')).toBeUndefined();
+    store.setMergeReadyMark('ws/repo#1', ['a', 'b']);
+    store.setMergeReadyMark('ws/repo#9', ['x']); // never observed
+    await store.flush();
+    const reloaded = new StateStore(memento, testLogger);
+    expect(reloaded.getMergeReadyMark('ws/repo#1')).toEqual(['a', 'b']);
+    expect(reloaded.getMergeReadyMark('ws/repo#9')).toBeUndefined();
+    reloaded.setMergeReadyMark('ws/repo#1', []);
+    expect(reloaded.getMergeReadyMark('ws/repo#1')).toEqual([]);
+    reloaded.setMergeReadyMark('ws/repo#1', undefined);
+    expect(reloaded.getMergeReadyMark('ws/repo#1')).toBeUndefined();
+  });
+
+  it('does not rewrite the state when a mark is unchanged', async () => {
+    store.recordPoll(REPO, [observed('ws/repo#1')], NOW);
+    await store.flush();
+    store.setMergeReadyMark('ws/repo#1', ['a']);
+    await store.flush();
+    const writes = memento.data.get(STATE_KEY);
+    store.setMergeReadyMark('ws/repo#1', ['a']);
+    await store.flush();
+    expect(memento.data.get(STATE_KEY)).toBe(writes);
+  });
+
+  it('forgets marks with the PR when it is pruned', () => {
+    store.recordPoll(REPO, [observed('ws/repo#1')], NOW);
+    store.setMergeReadyMark('ws/repo#1', ['a']);
+    store.recordPoll(REPO, [observed('ws/repo#2')], new Date(NOW.getTime() + 15 * 24 * 3600_000));
+    expect(store.getMergeReadyMark('ws/repo#1')).toBeUndefined();
+  });
+});

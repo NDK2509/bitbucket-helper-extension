@@ -9,6 +9,9 @@ import { ClaudeTerminals } from './terminal/claudeTerminals';
 import { OutputChannelLogger } from './util/outputChannelLogger';
 import { PrTreeProvider } from './views/prTreeProvider';
 
+/** Regaining focus after this long asks Bitbucket again for approvals and conflicts. */
+const WINDOW_AWAY_REFRESH_MS = 5 * 60_000;
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = new OutputChannelLogger();
   const credentials = new CredentialStore(context.secrets);
@@ -25,13 +28,30 @@ export function activate(context: vscode.ExtensionContext): void {
   controller.setViewVisibilityProbe(() => treeView.visible);
 
   const render = (): void => {
-    tree.setRoots(controller.buildTreeNodes());
+    tree.setRoots(controller.buildTreeNodes(), controller.dotStyle());
     const unread = controller.unreadTotal();
     treeView.badge =
       unread > 0 ? { value: unread, tooltip: `${unread} unread pull request item(s)` } : undefined;
   };
 
+  let blurredAt: number | undefined;
   context.subscriptions.push(
+    treeView.onDidChangeVisibility((event) => {
+      if (event.visible) {
+        controller.refreshStatusOnReturn();
+      }
+    }),
+    vscode.window.onDidChangeWindowState((state) => {
+      if (!state.focused) {
+        blurredAt = Date.now();
+      } else {
+        const away = blurredAt;
+        blurredAt = undefined;
+        if (away !== undefined && Date.now() - away > WINDOW_AWAY_REFRESH_MS) {
+          controller.refreshStatusOnReturn();
+        }
+      }
+    }),
     log,
     credentials,
     controller,

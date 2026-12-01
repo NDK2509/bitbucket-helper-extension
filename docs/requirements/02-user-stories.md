@@ -11,7 +11,7 @@ Glossary: **new** = not yet seen by the user since it was first fetched (unread)
 |------|-------|---------|
 | E1 | Connect to Bitbucket (setup and auth) | US-001..US-004 |
 | E2 | Polling engine | US-005..US-009 |
-| E3 | Sidebar view | US-010..US-018 |
+| E3 | Sidebar view | US-010..US-018, US-071..US-092 (PR status dots incl. authored-PR conflict and merge-ready rules, added 2026-12-01; US-088..US-092 = user-configurable merge-ready rule and notification, clarification 2026-12-01) |
 | E4 | Connect to the Claude Code session (the "Claude-session epic"; the request called it E5 - in this file E5 is Settings, so the new stories live here) | US-020..US-026, US-064..US-070 (session picker, added 2026-11-30) |
 | E5 | Settings, state and diagnostics | US-030..US-033 |
 | E6 | Later phases (not MVP) | US-040..US-046 |
@@ -120,6 +120,260 @@ As a developer, I want new things highlighted, so that I can tell what changed s
 
 ### US-018 Status bar summary (Could)
 - Given unread N > 0, Then a status-bar item shows `$(git-pull-request) N`; clicking it focuses the view.
+
+### PR status dots (added 2026-12-01; stories US-071..US-079)
+
+User request (verbatim): "If I approved the PR, please add a green dot to notify me. If I have a comment, add the red dot. If I haven't seen or haven't reviewed yet, add the yellow dot". Intent: every PR node in the sidebar carries at most one colored dot that tells me at a glance whether I need to act (red/yellow) or have already done my part (green). Purely local presentation of data the poller already has, plus one new data need (my approval state, US-075). Nothing is written to Bitbucket.
+Defaults being built in parallel by `senior-dev` (taken from the caller; each ambiguity is an OPEN item in 03, Q-51..Q-60):
+
+| Dot | Default meaning | Source of truth |
+|-----|-----------------|-----------------|
+| Green | PRs I REVIEW: I approved and nothing new needs me. PRs I AUTHORED (extra request 2026-12-01): merge-ready = every required approver approved AND at least `minApprovals` people in total approved (author excluded, required approvers included), both configurable globally and per repo (US-081 as superseded by US-088/US-089; the old `minOtherApprovals` is deprecated, US-092). | My participant entry (`approved` true) for reviewer PRs; all participants for authored PRs (US-075) |
+| Red | Unread comment activity by someone other than me (co-workers) on this PR, for PRs I review AND PRs I authored; "mark as read" clears it. | Existing unread model (US-012/013), no extra requests |
+| Yellow | PRs I review: the PR is unseen/new to me, OR I am a reviewer who has neither approved nor requested changes. PRs I authored: the PR has a merge conflict (US-083). | US-012 "new" flag; my participant entry (US-075); conflicts check (US-083) |
+| none | None of the above apply (for example: authored PR with no unread comment, no conflict and not yet merge-ready; I requested changes; non-OPEN). | - |
+
+Extra requirement 2026-12-01 (verbatim): "Same as my PR, if there is a comment from co-workers, please add the red dot. If a PR has conflict, add the yellow dot. If there are Mr Rikai.Thoan approved and another one approved, add the green dot for notify me the PR can be merged". It adds the authored-PR rules (US-080..US-087) and supersedes the earlier default "own PRs never get green / only red". A merge conflict overrides green (yellow wins by precedence).
+
+Clarification 2026-12-01 (verbatim): "I mean I can setting the number of approvals and who must be in the approval to notify me that the PR can be merged". Meaning: the merge-ready rule is NOT hard-coded to "Rikai.Thoan + one other". The user configures (a) the total number of approvals and (b) who must be among the approvers, and the extension notifies (dot AND a one-time toast) when a PR of mine becomes merge-ready under that rule. This supersedes the fixed wording of US-081/US-082/US-087 (see the UPDATE lines there) and adds US-088..US-092. Rikai.Thoan stays only as the local-build default of `requiredApprovers`.
+
+Precedence when several apply: red > yellow > green. Glossary additions: **dot state** = one of `red`, `yellow`, `green`, `none`, computed by a pure function from `{role, isNew, unreadCommentCount, myReviewState, prState}`; **my review state** = `approved` | `changesRequested` | `none` | `unknown`.
+
+### US-071 Single status dot per PR node with fixed precedence (Must)
+As a developer, I want one clear dot per PR, so that I can scan the list and see where I am needed.
+- Given a PR node, Then it shows exactly zero or one dot, computed by one pure function `computeDotState` (no UI or API access inside) from the inputs in the glossary; the tree item only renders its result.
+- Given red and yellow both apply, Then the dot is red; given yellow and green both apply, Then yellow; given red and green both apply, Then red.
+- Given no condition applies, Then no dot is shown (no grey/placeholder dot).
+- Given a PR node, Then the dot coexists with the existing PR cues (OPEN/DRAFT state, counts, linked-session `link` icon of US-069, new/unread marker of US-012); it must not hide or replace them.
+- Given the PR role is `author` (US-053 precedence, so also when I am author and reviewer), Then the dot follows the authored rules of US-080: red (unread comments), yellow (merge conflict only; never review-based yellow, and new-yellow cannot occur because own PRs are baselined as read, US-012), green only as merge-ready (US-081), never "I approved" green. UPDATE 2026-12-01: this replaces the earlier rule "red or none".
+- Given the dot state changes between polls, Then the tree item refreshes without collapsing or scrolling the tree.
+- Given `computeDotState` is unit-tested, Then the test table covers every combination of role x isNew x unread>0 x reviewState x prState (see test notes below).
+
+### US-072 Green dot: I approved (Must)
+As a reviewer, I want a green dot on PRs I already approved, so that I know I need do nothing there.
+- Given I am not the author and my participant entry has `approved` true (or `state` = `approved`), And no unread comment from others exists, And the PR is not new, When the tree renders, Then the PR shows a green dot with tooltip "Green dot - you approved this PR".
+- Given I approved, And a new comment by someone else arrives (unread), Then the dot turns red (precedence) and returns to green when I mark it read.
+- Given I approved and later un-approve on Bitbucket, When the next state refresh sees `approved` false, Then the green dot disappears and, if I am still a reviewer with no request-changes, turns yellow.
+- Given I authored the PR, Then this story does not apply; green on my own PR means merge-ready and is specified in US-081 (Q-52 answered by the extra request).
+- Given my review state is `unknown` (not yet fetched or request failed), Then no green dot is shown (never show green on unverified data).
+
+### US-073 Red dot: comment activity for me (Must)
+As a developer, I want a red dot when there are comments I have not seen, so that review feedback is not missed.
+- Given a tracked PR has at least one unread comment (US-012) whose author is not me, When the tree renders, Then the PR shows a red dot with tooltip "Red dot - N unread comment(s)" (N from the existing per-PR unread count).
+- Given I click the PR (open) or run "Mark as read" on the PR or on all (US-013), Then the red condition clears and the dot is recomputed (yellow/green/none) at once, and the state persists across restarts (US-030).
+- Given a comment I wrote myself, Then it never produces red (US-012 rule unchanged).
+- Given the first poll after install/sign-in or the first visit of a repo (US-054), Then existing comments are baselined as read and produce no red dot.
+- Given a comment is edited, Then no red (Q-11 default unchanged); given a new reply arrives on a resolved thread, Then red (Q-11 default: shown again).
+- Given a thread is resolved by someone else while unread comments remain, Then red stays until the comments are marked read (resolution does not clear unread).
+- Given the user's intent could mean other things (unresolved threads that mention or reply to me; comments I wrote), Then the default above applies until Q-51 is answered; the dot function takes the red condition as one boolean input so a different rule changes one place only.
+
+### US-074 Yellow dot: unseen or not yet reviewed (Must)
+As a reviewer, I want a yellow dot on PRs I have not looked at or not reviewed, so that review requests do not sit unnoticed.
+- Given a PR is new (first seen after the baseline, US-012 "new" flag) and has no red condition, Then it shows a yellow dot with tooltip "Yellow dot - new pull request".
+- Given the PR is new and I click it (open) or mark it read, Then the new flag clears; the dot is recomputed (it may stay yellow for the review reason below).
+- Given I am a reviewer (role `reviewer`, not author) and my review state is `none` (neither approved nor changes requested), Then the PR shows a yellow dot with tooltip "Yellow dot - awaiting your review", independent of the new flag and of mark-as-read (it clears only when I approve or request changes on Bitbucket).
+- Given my review state is `unknown`, Then no review-based yellow dot is shown (only the new-flag reason can produce yellow) and the PR tooltip says "Review status not loaded yet".
+- Given I am a participant who is not an explicit reviewer (US-058, Could), Then no review-based yellow (I was not asked to review).
+- Given the first run after install, Then PRs where I am a reviewer and have not approved show yellow (rule is state-based, not new-flag-based); this can be many dots at once and is accepted (OPEN: Q-57).
+- Given a draft PR where I am a reviewer, Then it is treated like any other (no special case; OPEN: Q-59).
+
+### US-075 Data source and freshness of my review state (Must; gated on spike S13)
+As a developer, I want the extension to know whether I approved, so that green and the review-based yellow are trustworthy.
+Verified facts (swagger, 2026-12-01; see [05 section 8](05-nfr-and-api-notes.md)): approval lives in the `participants` list (`role` PARTICIPANT/REVIEWER, `approved` boolean, `state` `approved`/`changes_requested`/null, `participated_on`); the `pullrequest` schema says "the API only returns this list when an API requests a pull request by id". `reviewers` carries accounts only (no approval flag). Whether the PR list can return `participants` via `fields=` and whether approving changes `updated_on` are `UNVERIFIED:` (no official statement found).
+- Given a tracked PR where I am reviewer (or participant, Could), When its review state is unknown or older than the refresh interval, Then it is fetched with `GET .../pullrequests/{id}` (or the cheaper source S13 proves, for example `fields=+values.participants` on the list) and my entry is found by matching `participants[].user.uuid` to my uuid (`GET /user`, E-1).
+- Given the refresh interval setting `bitbucketPr.statusDots.reviewRefreshMinutes` (default 10, min 2; ASSUMPTION Q-56), When the interval has passed, Then review state is re-fetched for reviewer PRs only, sequentially, through the request governor (US-052) at lower priority than authored/hot/comments, and counted in `Cm`.
+- Given a PR's `updated_on` or `comment_count` changed (existing change detection, US-006), Then its review state is refreshed in the same pass (cheap hint) even if the interval has not passed.
+- Given the sidebar is revealed after being hidden or the window regains focus after more than 5 minutes, Then review state of visible reviewer PRs older than 2 minutes is refreshed (debounced, honors the 5 s manual-refresh rule), so a browser-side approval shows within seconds of returning.
+- Given I click manual refresh (US-007), Then review state of all tracked reviewer PRs is refreshed regardless of age (bounded by a cap of 30 PRs per refresh; remainder on next tick).
+- Given authored PRs, Then participants are fetched too, but only for the merge-ready rule (US-081/US-084) and only when `bitbucketPr.mergeReady.enabled` is true; with it false, no request is made for authored PRs. UPDATE 2026-12-01 (earlier text said none were needed).
+- Given the request fails (401/403/429/5xx/timeout), Then the last known state is kept for up to 3x the refresh interval and then becomes `unknown` (no dot from review state); auth/rate-limit flows of US-002/US-008 apply; no extra notifications.
+- Given the response contains no entry for me, Then my review state is `none` (reviewer with no action yet), not an error.
+- Given `state` is `changes_requested` (or `approved` false with `state` `changes_requested`), Then my review state is `changesRequested`; given `approved` true or `state` `approved`, Then `approved`. If both fields disagree, `state` wins, and the disagreement is logged as a count only.
+- Given the budget (US-052, 600 req/h), Then worst case extra cost = reviewer PRs x (60 / refresh minutes) per hour (10 reviewer PRs at 10 min = 60/h); the poll interval stretch rule applies if the budget is exceeded.
+- Given logs, Then only counts and status codes are logged (no names, no PR content, NFR-S4).
+- Staleness note: if S13 shows that approving does NOT change `updated_on`, the interval/focus/refresh triggers above are the only freshness mechanism and the README says "approval changes made in the browser can take up to <interval> to show; click refresh for immediate"; if it does change `updated_on`, the change-hint path covers most cases and the interval can be raised.
+
+### US-076 Accessible dots: text, screen reader, not color alone (Must)
+As a developer who may be color-blind or use a screen reader, I want the meaning of each dot in text, so that I never depend on color.
+- Given a PR node with a dot, Then its tooltip's first line is `<Color> dot - <reason>` exactly as in US-072..US-074 (the color word is spelled out), and further lines list other reasons that were suppressed by precedence (for example "Also: awaiting your review").
+- Given the tree item, Then `accessibilityInformation.label` contains the PR label plus the same reason text (no color word needed), so a screen reader announces "PR #12 title, 2 unread comments".
+- Given no dot, Then the tooltip still states the review state when known ("You requested changes", "Review status: not loaded"), so absence of a dot is never ambiguous.
+- Given the dot colors, Then they use theme colors contributed as `bitbucketPr.statusDot.green|red|yellow` (defaults reference `charts.green`, `charts.red`, `charts.yellow`/`editorWarning.foreground`), so users and high-contrast themes can override them (NFR: 05 section 1.5 accessibility).
+- Given the default dot rendering, Then the three colors differ in more than hue where the platform allows (see US-077 for shape variant); at minimum the text above is always present.
+
+### US-077 Color-blind-safe style and on/off switch (Should)
+- Given setting `bitbucketPr.statusDots.style` = `dot` (default, matches the request) | `shape`, When `shape`, Then green uses a check-circle glyph, red a filled-circle-with-exclamation or `error`-like glyph, yellow a `warning`/ring glyph (exact codicons chosen by the developer; shapes must be distinguishable in grayscale), and tooltips are unchanged.
+- Given setting `bitbucketPr.statusDots.enabled` (default true), When false, Then no dots are shown and no review-state requests are made (US-075 is skipped; saves budget).
+- Given either setting changes, Then the tree refreshes without a reload.
+- ASSUMPTION: Q-54; red/green is the most common color-blind confusion pair, so the shape style exists even though the request names only colors.
+
+### US-078 Edge states: changes requested, merged/declined, drafts, re-approval (Should)
+- Given my review state is `changesRequested` (I requested changes), And no red/new condition, Then no dot is shown (neither yellow, because I did review, nor green, because I did not approve), and the tooltip says "You requested changes" (OPEN: Q-53; default none).
+- Given someone else requested changes on a PR I authored, Then no dot from that alone (red only via unread comments) and it blocks green (US-085); OPEN: Q-53.
+- Given a PR is MERGED, DECLINED or SUPERSEDED, Then it is not in the tree (open-only, Q-17/Q-34) so no dot exists; if one is ever shown (future "recently closed"), its dot state is `none`.
+- Given a PR is a draft and I am a reviewer, Then the same rules apply (Q-59).
+- Given I approved and new commits are pushed, Then Bitbucket decides: if it resets approvals (repo setting, `UNVERIFIED:` how it appears in the payload) my `approved` becomes false and yellow returns at the next refresh; the extension does not compare commit hashes itself (Q-60).
+- Given I am removed as reviewer, Then the PR drops from "Reviewing" (US-053) and so does its dot.
+
+### US-079 Activity Bar badge reflects attention (Could)
+- Given the existing view badge (US-012) counts unread items, Then it stays the default (`bitbucketPr.badge.mode` = `unreadItems`).
+- Given the setting is `attentionPrs`, Then the badge shows the number of PRs whose dot is red or yellow (tooltip "3 pull requests need attention: 2 red, 1 yellow"), hidden when 0; `off` hides the badge.
+- Given either mode, Then the badge never counts green PRs and updates in the same refresh as the dots.
+- OPEN: Q-55 whether the user wants this at all; the status-bar item (US-018) follows the same mode when present.
+
+### Authored-PR rules: co-worker comments, conflicts, merge-ready (extra request 2026-12-01; stories US-080..US-087)
+
+Known facts used (swagger, 2026-12-01; details and `UNVERIFIED:` items in [05 section 8](05-nfr-and-api-notes.md)): approval and request-changes state live in `participants[]` (`approved`, `state`), returned only by PR-by-id; a PR-level conflicts endpoint `GET .../pullrequests/{id}/conflicts` exists (redirects to the repository file-conflicts list, items `{path, scenario, message}`); branch restrictions of kind `require_approvals_to_merge`, `require_no_changes_requested`, `require_passing_builds_to_merge`, `reset_pullrequest_approvals_on_change` etc. exist; merge is `POST .../merge` (write scope, out of scope here).
+
+### US-080 Dot semantics for PRs I authored (Must)
+As an author, I want my own PRs to show when co-workers commented, when they are blocked by a conflict, and when they are ready to merge, so that I know what to do next.
+- Given a PR where I am author (US-053 precedence), When the dot is computed, Then: red if there is an unread comment by someone other than me (US-073, same rule as for reviewer PRs); else yellow if the PR has a merge conflict (US-083); else green if merge-ready (US-081); else no dot.
+- Given unread comments exist and the PR is also conflicted or merge-ready, Then red wins (precedence); the tooltip lists the other facts as extra lines (US-076).
+- Given the conflict state or the approvals are `unknown` (not yet fetched, request failed), Then neither yellow-conflict nor green is shown (never show green on unverified data) and the tooltip says "Merge status not loaded yet".
+- Given I authored the PR and also the review-based rules of US-072/074 would apply, Then they do not (author wins).
+- Given the comment is from a co-worker, Then "co-worker" = any user whose account is not mine; bots count (no filtering in this slice, OPEN: Q-66).
+
+### US-081 Green dot: PR is ready to merge (Must)
+UPDATE 2026-12-01 (clarification): the approval condition below ("at least `minOtherApprovals` other accounts") is SUPERSEDED by US-088: the rule is `minApprovals` total approvals (author excluded, required approvers included) AND all `requiredApprovers` approved, resolved per repo by US-089. Everything else in this story (no conflict, no unread comment, no change request, draft, disabled switch, tooltip basis) is unchanged. The tooltip example "approved by Rikai.Thoan and 1 other" remains correct for the defaults.
+As an author, I want a green dot when the people I need have approved, so that I know I can merge.
+- Given a PR I authored, And every account in `bitbucketPr.mergeReady.requiredApprovers` (default `["Rikai.Thoan"]`, ASSUMPTION Q-65) has an approved entry in `participants`, And at least `bitbucketPr.mergeReady.minApprovals` accounts in total (default 2, includes the required approvers, excludes the author; was `minOtherApprovals`, deprecated, US-092) have approved, And no conflict exists, And no unread comment exists, And no blocking change request exists (US-085), When the tree renders, Then the PR shows a green dot with tooltip "Green dot - ready to merge: approved by Rikai.Thoan and 1 other".
+- SUPERSEDED by US-088: the "other approvers" concept is gone; any non-author account with an approval counts toward `minApprovals`, required approvers included (Q-67 answered by the clarification: the number is the user's choice). No seniority or team check (Q-76/Q-77).
+- Given only the required approver approved (0 others) or only others approved (required missing), Then no green; tooltip (no dot, line) says "Waiting for: Rikai.Thoan" or "Needs 1 more approval".
+- Given the required list is empty, Then only `minApprovals` applies (for example 2 = "any two people"); given `minApprovals` is 0 AND the required list is empty, Then green is never shown (a rule with no condition is treated as disabled, with a one-time log line). Full edge table in US-088.
+- Given `bitbucketPr.mergeReady.enabled` is false, Then authored PRs never show green and no participants request is made for them.
+- Given a PR is green and a reviewer un-approves, a conflict appears, or a co-worker comments, Then the dot changes at the next refresh (green -> none/yellow/red).
+- Given the PR is a draft, Then no green (a draft is not mergeable by intent; OPEN: Q-59 for reviewer drafts).
+- Given the extension shows green, Then it makes NO claim that Bitbucket will accept the merge (branch restrictions, builds, tasks are checked by Bitbucket); tooltip footer says "Based on approvals and conflicts only" (see US-086 for optionally respecting branch rules).
+
+### US-082 Required approvers: configuration and identity matching (Must)
+UPDATE 2026-12-01: this story keeps ownership of identity matching (nickname / display name / account id / uuid). The setting may now also be overridden per repo (US-089) and edited through the guided command (US-090); the merge-ready evaluation (counting, all-of semantics) lives in US-088.
+As a developer, I want to name the required approver once, so that "Mr Rikai.Thoan approved" is evaluated correctly.
+- Given the setting `bitbucketPr.mergeReady.requiredApprovers` (string array, user scope only, not applicable from workspace settings, NFR-D5 style), When it contains entries, Then an entry matches a participant if, compared case-insensitively and after trimming, it equals the account's `nickname`, `display_name`, `account_id` or `uuid` (braced or not); a match on several accounts is ambiguous.
+- Given an entry matches no participant on a PR (for example the person is not a reviewer there), Then that PR is not merge-ready ("Waiting for: Rikai.Thoan") unless `bitbucketPr.mergeReady.requiredOnlyWhenReviewer` is true (default false; ASSUMPTION Q-68: always required).
+- Given the setting contains a name that never matches any account seen in the last N polls, Then a one-time notice says "Required approver 'Rikai.Thoan' not found in any tracked PR; use the nickname or account id" with a command to pick from known participants (Could).
+- Given the setting holds only names (no secrets), Then it may appear in settings sync; names are rendered as plain text everywhere (NFR-D3).
+- Given the extension is published, Then the shipped default must not embed a personal name (OPEN: Q-65: default may be `[]`, in which case the user's own settings carry "Rikai.Thoan"; the developer's in-flight default `["Rikai.Thoan"]` is accepted for the local build only).
+- Given a pure function `isMergeReady(participants, author, config)`, Then it is unit-tested with fixtures for: required only, others only, both, required un-approved, author self-approval ignored, duplicate accounts, case differences, unknown state.
+
+### US-083 Conflict detection: yellow dot on a conflicted PR I authored (Must; gated on spike S14)
+As an author, I want to see when my PR has a merge conflict, so that I rebase or merge the target before reviewers waste time.
+- Given an authored OPEN PR, When its conflict state is refreshed, Then the extension calls `GET /repositories/{ws}/{repo}/pullrequests/{id}/conflicts` (read scope `read:pullrequest:bitbucket`), follows the redirect only to `api.bitbucket.org` (NFR-S3), and treats a non-empty `values` (file conflict objects `{path, scenario, message}`) as `conflicted`, an empty `values` as `clean`; the exact semantics are `UNVERIFIED:` until S14 (including whether a pending/computing state exists).
+- Given `conflicted`, Then the PR shows a yellow dot with tooltip "Yellow dot - merge conflict in N file(s)" (N capped at the first page; file paths listed only as plain text in the tooltip, max 5).
+- Given the PR is conflicted and also has all approvals, Then the dot is yellow, not green (conflict overrides green).
+- Given the conflicts endpoint answers 404/403/5xx/timeout or an unexpected shape, Then the state is `unknown` (no yellow, no green), logged as a status code only, and the feature is not retried more often than the normal interval; given 429, US-008 applies.
+- Given the old approach (diffstat with the `merge` parameter and statuses like "merge conflict") Then it is NOT used: the `merge` parameter is announced for removal (date per Atlassian notice, `UNVERIFIED:` not independently confirmed; reported as 2026-09-04) and the documented diffstat `status` enum is only added/removed/modified/renamed.
+- Given no endpoint gives a clean answer (S14 fails), Then fallback = no conflict dot and a single status note "Conflict detection unavailable"; the extension never guesses from `updated_on` or from POSTing to `/merge`.
+- Given reviewer PRs (I am not author), Then no conflict dot (the conflict is the author's problem; OPEN: Q-69).
+
+### US-084 Freshness and request cost of conflict and approval state (Must)
+- Given authored OPEN PRs, When the interval `bitbucketPr.mergeReady.refreshMinutes` (default 10, min 2; shared by conflict and participants refresh, ASSUMPTION Q-70) has passed, Then per PR: one `GET .../pullrequests/{id}` (participants) and one `GET .../pullrequests/{id}/conflicts` are issued, sequentially, through the governor (US-052) with lower priority than authored/hot/comments; worst case 2 x authored PRs x (60 / minutes) requests per hour (5 PRs at 10 min = 60/h).
+- Given a conflict can appear when the destination branch moves without any change to my PR (PR `updated_on` unchanged, `UNVERIFIED:`), Then the interval refresh is the only reliable trigger; the change-hint (`updated_on`/`comment_count` change), view reveal, window focus after 5 min and manual refresh also trigger a refresh (same rules as US-075).
+- Given the PR is already red or already known conflicted, Then the participants fetch may be skipped that cycle (the dot cannot change to green) - optimization, optional.
+- Given the cap of 30 PRs per manual refresh (US-075), Then it applies to the sum of reviewer and authored PRs; the rest continue on the next tick.
+- Given request failures, Then last known state is kept for up to 3x the interval, then `unknown`.
+- Given sign-out, pause, or `statusDots.enabled` false, Then all of this stops; logs contain counts only.
+
+### US-085 Changes requested and approval resets affect merge-ready (Should)
+- Given a PR I authored, And any participant has `state` = `changes_requested`, Then green is blocked (no green) and the dot is none unless red/yellow applies; tooltip line "Changes requested by <name>" (OPEN: Q-71; default blocks, mirroring the Bitbucket branch restriction kind `require_no_changes_requested`).
+- Given Bitbucket resets approvals when the source branch changes (branch restriction kinds `reset_pullrequest_approvals_on_change` / `smart_reset_pullrequest_approvals`, and `reset_pullrequest_changes_requested_on_change`), When new commits are pushed, Then `approved` flags become false as reported by Bitbucket and green disappears at the next refresh; the extension never remembers an earlier approval itself and never compares commit hashes (Q-60).
+- Given approvals are NOT reset by the repository settings, Then an approval given before later commits still counts as approved (the extension follows Bitbucket; the tooltip does not claim the approval covers the latest commit).
+- Given reports that REST output can lag behind the UI when reset-on-change is active (Atlassian issue BCLOUD-13446 title: "PR's approval UI is not properly updated via REST API while using 'Reset approvals' feature", `UNVERIFIED:` status and scope), Then the manual refresh button is the documented remedy and S14 checks it.
+
+### US-086 Respect branch restrictions and build status (Could; gated on spike S15)
+- Given the setting `bitbucketPr.mergeReady.respectBranchRules` (default false), When true, Then for the destination branch the extension reads the repository's branch restrictions (cached 24 h, identifiers only, scope probably `read:repository:bitbucket`, admin-only visibility `UNVERIFIED:`) and requires: the configured minimum approvals if `require_approvals_to_merge`, no change requests if `require_no_changes_requested`, successful builds if `require_passing_builds_to_merge` (build state from the PR statuses endpoint, `UNVERIFIED:` shape), all tasks/comments resolved if `require_tasks_to_be_completed` / `require_all_comments_resolved`.
+- Given the restrictions cannot be read (403: non-admin), Then the feature degrades to the simple rule of US-081 with a one-time note.
+- Given default false, Then merge-ready means only "required approvers + N others, no conflict, no change request".
+
+### US-087 Notify on merge-ready and merge from the editor (Could / Won't)
+UPDATE 2026-12-01 (clarification): the toast below is PROMOTED to Must and fully specified in US-091 (de-duplication per PR + approver set, no spam on first run, re-arm rules). Only the "Won't: Merge button" part of this story remains in force.
+- SUPERSEDED by US-091 (was Could): Given a PR I authored transitions into merge-ready, When the poll detects it, Then ONE aggregated toast (US-015 rules, never repeated for the same transition) says "PR #12 is ready to merge" with actions "Show" and "Open in Bitbucket"; gated by `bitbucketPr.notifications`.
+- Won't (this iteration): a Merge button. It needs a write scope (`write:pullrequest:bitbucket`, merge endpoint also returns 409/555 and may queue with 202 per swagger), explicit confirmation and merge-strategy choice; belongs to US-045 (Phase 2+). The dot is the notification; the user merges in Bitbucket via "Open in Bitbucket" (US-014).
+- OPEN: Q-72 whether a toast or merge button is wanted.
+
+### Configurable merge-ready rule (clarification 2026-12-01; stories US-088..US-092)
+
+User words (verbatim): "I mean I can setting the number of approvals and who must be in the approval to notify me that the PR can be merged". Intent: I decide how many approvals make my PR mergeable and who has to be among the approvers; the extension tells me the moment a PR of mine satisfies that rule. Purely local evaluation of data the poller already fetches (US-075/US-084); nothing is written to Bitbucket, nothing is merged.
+Glossary additions: **rule** = `{minApprovals, requiredApprovers}`; **effective rule** = the rule after per-repo resolution (US-089); **counted approvers** = distinct non-author accounts with an approval (`approved` true or `state` `approved`, US-075 reading rules); **approver set** = the set of counted-approver uuids at the moment a PR becomes merge-ready (used for notification de-duplication); **baseline pass** = the first evaluation after install, sign-in, or a rule change (US-091).
+
+### US-088 Merge-ready rule: total approvals plus required approvers (Must)
+As an author, I want to set how many approvals I need and who must be among them, so that "ready to merge" matches my team's real rule.
+- Given the setting `bitbucketPr.mergeReady.minApprovals` (integer, default 2, minimum 0, user scope), Then it is the TOTAL number of distinct approvers needed, counted over counted approvers: the author is never counted (self-approval ignored), required approvers ARE counted (so "Rikai.Thoan + one other" is `minApprovals` 2 with that one required name; the old fixed rule maps to the defaults).
+- Given the setting `bitbucketPr.mergeReady.requiredApprovers` (string array, default `["Rikai.Thoan"]` for the local build, ASSUMPTION Q-65; user scope; matching rules of US-082), Then EVERY listed person must have approved (all-of semantics, ASSUMPTION Q-76); one missing required approver means not merge-ready regardless of the count.
+- Given the effective rule R and an authored OPEN PR, When `isMergeReady` is evaluated, Then it is true only if: every required approver is among counted approvers AND the number of counted approvers >= `minApprovals` AND the existing blockers of US-081/US-085 are absent (no conflict, no unread comment, no change request, not a draft).
+- Edge table (all pure-function fixtures):
+
+| minApprovals | requiredApprovers | Result |
+|--------------|-------------------|--------|
+| 2 | [Rikai.Thoan] | Rikai + any one other approved: ready; Rikai only: waiting for 1 more; two others without Rikai: waiting for Rikai |
+| 1 | [] | any single non-author approval: ready |
+| 0 | [A] | only A must approve (count irrelevant): ready when A approved |
+| 0 | [] | rule has no condition: never ready (treated as disabled, one-time log line; US-081) |
+| 2 | [A, B, C] | effective minimum is 3 (all required must approve); no error; the guided command warns (US-090) |
+| 3 | [A] | A + two others |
+
+- Given a required approver is the author of this PR (for example I am Rikai.Thoan myself), Then that name is skipped for this PR (an author cannot approve own PR, `UNVERIFIED:` per 05 section 8.2) and `minApprovals` still applies to the others (ASSUMPTION Q-84).
+- Given the same person matches two entries or appears twice in `participants`, Then they are counted once (dedupe by `uuid`).
+- Given a participant has `state` `changes_requested` (approval flag false) Then they are not a counted approver; the change-request block of US-085 applies.
+- Given the PR is not merge-ready, Then the tooltip states progress and what is missing, as plain text, for example "Approvals 1 of 2; waiting for Rikai.Thoan" or "Approvals 1 of 2; needs 1 more"; given merge-ready, "Green dot - ready to merge: 2 of 2 approvals (Rikai.Thoan, Linh Tran). Based on approvals and conflicts only".
+- Given the value is invalid (not an integer, negative, above 20, not a number), Then the default 2 is used and a one-time warning names the setting; given `requiredApprovers` has non-string or empty-string entries, Then those entries are ignored with a one-time warning.
+- Given I change either setting, Then dots and tooltips recompute from the already fetched participants without a reload and without extra requests (US-084 costs unchanged).
+- Given `bitbucketPr.mergeReady.enabled` is false, Then nothing here is evaluated (US-081).
+- Given logs, Then only the rule shape (counts) is logged, never names (NFR-S4/NFR-D6 style).
+
+### US-089 Per-repository overrides of the rule (Should)
+As an author working across repos with different policies, I want a different approval count or required approver per repo, so that one global rule does not misreport the others.
+- Given the setting `bitbucketPr.mergeReady.rules` (array of `{repo, minApprovals?, requiredApprovers?}`, default `[]`, user scope), When a PR's destination repo `workspace/repo_slug` is evaluated, Then the FIRST entry (array order, ASSUMPTION Q-80) whose `repo` glob matches supplies the effective rule; no match means the global rule.
+- Given the glob, Then it matches the full name `workspace/repo_slug` case-insensitively with `*` as the only wildcard (`acme/*` = a whole workspace, `acme/web-*`, exact `acme/api`); no regex, no `**` (ASSUMPTION Q-80). This is the per-workspace mechanism too (`workspace/*`).
+- Given an entry omits `minApprovals` or `requiredApprovers`, Then that field is inherited from the global setting; given `requiredApprovers` is present and `[]`, Then it means "nobody required in this repo" (replaces, never merges with, the global list).
+- Given an entry is malformed (missing/empty `repo`, wrong types, invalid number), Then only that entry is skipped with a one-time warning naming its index; other entries and the global rule still work.
+- Given the PR is a fork PR or lives in a repo reached via any discovery source (US-053), Then the destination repo (`destination.repository.full_name`) is used, same key as everywhere else.
+- Given a rule applies, Then the tooltip's last line names its origin ("Rule: global" or "Rule: acme/* (override)") so a surprising dot is explainable.
+- Given the setting is changed in workspace-level settings (for example a team `.vscode/settings.json`), Then it is ignored and a one-time note explains that rules are read from user settings only (ASSUMPTION Q-81, same trust reasoning as US-082 and NFR-D5).
+- Given a pure function `resolveMergeReadyRule(repoFullName, config)`, Then it is unit-tested: no match, first-match order, inherited fields, explicit empty required list, case differences, `*` placement, malformed entries, workspace-wide glob.
+
+### US-090 Guided command "Configure Merge-Ready Rules" (Should)
+As a developer, I want a guided way to set the rule, so that I do not hand-edit JSON for a required name or glob.
+- Given I run the command (palette title "Bitbucket PR: Configure Merge-Ready Rules"; ID by convention `bitbucket-pr.mergeReady.configure`, developer confirms the exact ID), Then a QuickPick asks what to edit: "Global rule", "Add or edit a repository override", "Remove an override", "Show current rules".
+- Given "Global rule", Then an input box asks for the number of approvals (prefilled with the current value, validated: integer 0..20, inline error text), then a multi-select QuickPick of required approvers offers (a) people seen as participants in tracked PRs (display name plus nickname, plain text, stable id kept for the match) and (b) "Enter a name or id manually..." (US-082 matching), with currently configured names pre-checked.
+- Given the chosen number is lower than the number of required approvers, Then a warning line says "All N required approvers must approve, so the effective minimum is N" and the user may still continue.
+- Given "Add or edit a repository override", Then the user picks a repo (known repos from tracked PRs, or type a glob; validated non-empty, `*` only), then the same two questions, each with "Inherit global" as an option.
+- Given any change, Then before writing, a confirmation shows the resulting JSON-equivalent summary ("Global: 2 approvals, required: Rikai.Thoan. acme/*: 1 approval, required: nobody") with "Save" and "Cancel"; nothing is written on cancel (human in the loop, nothing silently changes settings).
+- Given Save, Then values are written to USER settings (`ConfigurationTarget.Global`) only, never workspace settings, and the tree refreshes at once (US-088).
+- Given the user has not fetched any PRs yet, Then the manual entry path still works.
+- Given Escape at any step, Then nothing is written.
+- Given the command appears in the Command Palette and in the title-bar overflow menu of the view (ASSUMPTION), Then it works signed out as well (it only edits settings).
+- Test notes: the flow is a thin UI adapter over pure `validateRule`/`mergeRules`/`summarizeRules` functions; the manifest test asserts the command and that it is not contributed to workspace-scope settings.
+
+### US-091 One-time toast when a PR becomes merge-ready (Must)
+As an author, I want to be told once when my PR can be merged, so that I merge promptly without watching the tree.
+- Given an authored PR whose evaluation changes from not-merge-ready (known state) to merge-ready under its effective rule, When the poll or refresh detects it, Then ONE toast per poll cycle is shown (several PRs are aggregated, US-015 style): "PR #12 is ready to merge" or "3 pull requests are ready to merge", with actions "Show" (focus the PR in the view) and "Open in Bitbucket" (single PR only, US-014); there is no Merge button (US-087 Won't).
+- Given de-duplication, Then a notified key is `workspace/repo#id` plus the sorted approver set (uuids) at the moment of the transition, stored in `globalState` (identifiers only, versioned, pruned with the PR by US-030 rules); a toast is never shown twice for the same key, even if the PR leaves and re-enters merge-ready (for example conflict fixed, a comment read) with the same approver set.
+- Given the approver set differs (someone else approved or an approval was withdrawn and replaced) when the PR re-enters merge-ready, Then it counts as a new transition and a new toast is allowed (ASSUMPTION Q-78: re-arm by changed approver set only).
+- Given the first evaluation after install, sign-in, enabling `mergeReady.enabled`, or a change of the rule settings (baseline pass), Then PRs that are ALREADY merge-ready are recorded as notified silently (green dot only, no toast): no spam at first run (ASSUMPTION Q-79: also after a rule change).
+- Given a PR is first tracked after the baseline and its first known evaluation is already merge-ready (for example approved in the browser before the extension saw it), Then it is recorded silently (only an observed not-ready -> ready change notifies).
+- Given a state of `unknown` (fetch failed, US-075/US-084) followed by merge-ready, Then it notifies only if the last KNOWN state was not-ready and the key was not notified before; `unknown` itself never notifies and never clears a notified key.
+- Given a blocker appears (conflict, unread comment, change request) while the approvals are complete, Then the PR is not merge-ready and no toast is shown; when the blocker clears it follows the de-duplication rules above (no second toast for the same approver set).
+- Given the PR is closed (merged/declined) or leaves the tree, Then its notified keys are pruned with it.
+- Given `bitbucketPr.notifications` is `off`, Then no toast (dot only); for `all`, `prsOnly`, `commentsOnly` the merge-ready toast is shown (it is neither a new PR nor a new comment; ASSUMPTION Q-82, a dedicated toggle is a later option). The toast is not suppressed by the view being focused (rare, actionable), but the dedup key is stored in every case.
+- Given the toast text, Then it contains PR number and title only as plain text (NFR-S5), never comment content, and logs record counts only.
+- Given the transition logic, Then it is a pure function `detectMergeReadyTransitions(previousState, currentState, notifiedKeys, baseline)` returning the PRs to notify and the new keys, unit-tested with fake data: first run, same set, changed set, unknown in between, blocker toggling, rule change, closed PR pruned.
+
+### US-092 Deprecate `minOtherApprovals` and migrate (Must)
+As a developer who already set the earlier option, I want it to keep working for a while, so that nothing silently changes meaning.
+- Given the manifest, Then `bitbucketPr.mergeReady.minOtherApprovals` stays declared with a `deprecationMessage` pointing to `minApprovals`, no longer shown as the primary option, and its default value is removed (no default means "not set by the user").
+- Given the user has set `minOtherApprovals` (user settings value present) and has NOT set `minApprovals`, Then the effective `minApprovals` = `minOtherApprovals` + number of distinct required approvers (the old rule was "all required plus N others"; with the old defaults this equals 2), and a one-time notice offers "Migrate to minApprovals" (writes the computed number to user settings and clears the deprecated key after confirmation) or "Dismiss".
+- Given the user has set `minApprovals`, Then `minOtherApprovals` is ignored entirely (no conflicting rules, no merging), and a one-time log line says so.
+- Given neither is set, Then the defaults of US-088 apply (2 total, required `["Rikai.Thoan"]`).
+- Given the extension is still a local build with no published release (ASSUMPTION Q-83), Then the developer may omit the migration notice and keep only the deprecation declaration plus the fallback read; removal of the key is planned for the first release after publishing (one release of grace).
+- Given tests, Then fixtures cover: only old set, only new set, both set, neither, old set with an empty required list (effective = N), and the manifest test asserts the `deprecationMessage`.
+
+### US-071..079 test notes for `senior-dev`
+- Pure unit tests: `computeDotState` truth table (role author/reviewer; isNew; unread 0/n; review state approved/changesRequested/none/unknown; draft; non-OPEN), precedence, author-never-green, unknown-never-green; `deriveMyReviewState(participants, myUuid)` with fixtures: absent entry, `approved` true with `state` null, `state` changes_requested, disagreeing fields, REVIEWER vs PARTICIPANT, missing `participants` key.
+- Freshness tests with fake timers: refresh interval, change-hint refresh, focus refresh debounce, manual refresh cap, failure keeps last state for 3x then `unknown`, governor priority and budget.
+- Tree tests: tooltip first line text per state, `accessibilityInformation.label`, dot coexists with link icon and draft state; hostile PR title/author names rendered as plain text in the tooltip.
+- Manifest tests: settings `bitbucketPr.statusDots.enabled|style|reviewRefreshMinutes`, `bitbucketPr.badge.mode`, `bitbucketPr.mergeReady.*` (below), color contributions `bitbucketPr.statusDot.*`.
+- US-080..087: extend the `computeDotState` truth table with `conflictState` (clean/conflicted/unknown) and `mergeReady` (true/false/unknown): conflict beats green; red beats both; unknown never green or yellow-conflict; reviewer PR with conflict has no conflict dot; draft authored PR never green. `isMergeReady` fixtures as in US-082. `conflicts` endpoint tests with mocked HTTP: 302 redirect to the same host followed, redirect to another host refused, empty values, N values, 404, 429, malformed body. Hostile display names (`[x](command:...)`) are inert in tooltips.
+- US-088..092: `isMergeReady(participants, author, effectiveRule)` edge table of US-088 (including author as required approver, duplicate accounts, `changes_requested`, `unknown`); `resolveMergeReadyRule` fixtures of US-089; settings parsing in `config/parse.ts` (invalid number, empty-string names, malformed `rules` entries skipped individually, workspace-scope values ignored); `detectMergeReadyTransitions` fixtures of US-091 (first run silent, no repeat for the same approver set, new toast for a changed set, `unknown` in between, rule change baseline, pruning); `minOtherApprovals` migration table of US-092. Manifest test: `minApprovals` (default 2), `requiredApprovers`, `rules` (array schema), deprecated `minOtherApprovals` with `deprecationMessage`, the configure command.
 
 ---
 
@@ -279,6 +533,19 @@ Failure modes
 | `bitbucketPr.includeRoles` | `["author","reviewer"]` | |
 | `bitbucketPr.claude.sessionsDir` | `""` | Override for the Claude config dir (US-065); empty = `$CLAUDE_CONFIG_DIR` or `~/.claude`; machine/user scope only |
 | `bitbucketPr.claude.maxSessionsListed` | 200 | Session picker list cap (US-065) |
+| `bitbucketPr.statusDots.enabled` | true | US-077; false = no dots and no review-state requests |
+| `bitbucketPr.statusDots.style` | `dot` | `dot` / `shape` (US-077) |
+| `bitbucketPr.statusDots.reviewRefreshMinutes` | 10 | Re-fetch my review state for reviewer PRs (US-075), min 2 |
+| `bitbucketPr.badge.mode` | `unreadItems` | `unreadItems` / `attentionPrs` / `off` (US-079, Could) |
+| `bitbucketPr.mergeReady.enabled` | true | US-081; false = no green/conflict dots for authored PRs and no extra requests |
+| `bitbucketPr.mergeReady.minApprovals` | 2 | US-088; integer 0..20; TOTAL approvals needed, author excluded, required approvers included; user scope |
+| `bitbucketPr.mergeReady.requiredApprovers` | `["Rikai.Thoan"]` | US-082/US-088; ALL must have approved; nickname, display name, account id or uuid; user scope; default under review (Q-65: published default should be `[]`) |
+| `bitbucketPr.mergeReady.rules` | `[]` | US-089; array of `{repo (glob on workspace/repo_slug), minApprovals?, requiredApprovers?}`; first match wins, omitted fields inherit the global value; user scope |
+| `bitbucketPr.mergeReady.minOtherApprovals` | (no default) | DEPRECATED (US-092); read only as a fallback when `minApprovals` is not set: effective = value + number of required approvers; has `deprecationMessage` |
+| `bitbucketPr.mergeReady.requiredOnlyWhenReviewer` | false | US-082 (Q-68) |
+| `bitbucketPr.mergeReady.refreshMinutes` | 10 | US-084; min 2; conflict + participants refresh for authored PRs |
+| `bitbucketPr.mergeReady.respectBranchRules` | false | US-086 (Could) |
+Command (US-090): "Configure Merge-Ready Rules" (ID by convention `bitbucket-pr.mergeReady.configure`; developer confirms). The merge-ready toast (US-091) has no setting of its own: it follows `bitbucketPr.notifications` (`off` = no toast; Q-82).
 Credentials are never settings.
 
 ### US-033 Diagnostics (Should)
@@ -435,6 +702,8 @@ Commands: `bitbucket-pr.discovery.rescan`, `bitbucket-pr.discovery.chooseWorkspa
 - Must (MVP, shipped): US-001, 002, 003, 005, 006, 007, 008, 010, 011, 012, 013, 014, 020, 021, 022, 023, 030, 031, 032
 - Must (P1.2 auto-discovery): US-047, 048, 049, 050, 051, 052, 053, 054, 055
 - Must (session picker, phase P1.3): US-064, 065, 066, 067 (save link), 068, 069, 070; US-025 is superseded by US-065
-- Should: US-009, 015, 016, 017, 024, 033 and, for E7, US-056, 057, 062, 063; for the picker, the "Link and open" button of US-067
-- Could: US-004 (superseded by US-049), 018, 026 and, for E7, US-058, 059, 060, 061; for the picker, clipboard prefill (US-068), "Match on PR title" ranking hint (Q-46)
+- Must (PR status dots, phase P1.4): US-071, 072, 073, 074, 075 (gated on spike S13), 076; authored-PR rules US-080, 081 (rule superseded by US-088), 082, 083 (gated on spike S14), 084; configurable merge-ready rule and notification (clarification 2026-12-01): US-088, 091, 092
+- Should: US-009, 015, 016, 017, 024, 033 and, for E7, US-056, 057, 062, 063; for the picker, the "Link and open" button of US-067; for the dots, US-077, 078, 085; for the merge-ready rule, US-089 (per-repo overrides), US-090 (guided command)
+- Could: US-004 (superseded by US-049), 018, 026 and, for E7, US-058, 059, 060, 061; for the picker, clipboard prefill (US-068), "Match on PR title" ranking hint (Q-46); for the dots, US-079 (activity-bar attention badge), US-086 (respect branch rules, gated on S15); the former US-087 toast is now Must as US-091
+- Won't (dots): Merge button (US-087, belongs to US-045); any-of / group / team approvers (Q-76, Q-77); roll-up dots on group nodes (Q-63)
 - Won't (this iteration): E6; discovery of PRs only by mention; MERGED/DECLINED PRs in discovery (OPEN only); PRs in workspaces I am not a member of without an explicit repo entry; webhooks.

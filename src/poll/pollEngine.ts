@@ -1,12 +1,26 @@
 import { isApiError } from '../api/errors';
 import { isSameUser } from '../api/identity';
+import { mergeRuleFor } from '../api/mergeRule';
+import type { MergePolicy, MergeRule } from '../api/mergeRule';
+import { mergeReadiness, myReviewState } from '../api/review';
+import type { ConflictState, MergeReadiness, MyReview } from '../api/review';
+import { collectKnownPeople } from '../api/people';
+import type { KnownPerson } from '../api/people';
 import { repoKey } from '../api/types';
-import type { BitbucketUser, Page, PullRequest, PullRequestComment, RepoRef } from '../api/types';
+import type {
+  BitbucketUser,
+  Page,
+  Participant,
+  PullRequest,
+  PullRequestComment,
+  RepoRef,
+} from '../api/types';
 import type { WorkspaceDirectory } from '../discovery/workspaceDirectory';
 import { filterWorkspaces } from '../discovery/workspaceFilter';
 import type { StateStore } from '../state/stateStore';
 import type { NewActivity, ObservedPr } from '../state/types';
 import type { Logger } from '../util/logger';
+import { mergeVerdict, nextMergeReadyMark } from './mergeReadyAlerts';
 import {
   classifyFromList,
   mergeCandidates,
@@ -36,6 +50,11 @@ export interface PollSource {
     prId: number,
     signal?: AbortSignal,
   ): Promise<Page<PullRequestComment>>;
+  getConflictState(
+    repo: RepoRef,
+    prId: number,
+    signal?: AbortSignal,
+  ): Promise<ConflictState | undefined>;
   readonly lastRateLimit: { nearLimit: boolean };
 }
 
@@ -54,6 +73,18 @@ export interface PollConfig {
   repositories: RepoRef[];
   includeRoles: Role[];
   discovery: DiscoveryConfig;
+  /** Which approvals make my own PR "ready to merge" (rules per repository). */
+  mergePolicy: MergePolicy;
+  statusDots: StatusDotsConfig;
+}
+
+export interface StatusDotsConfig {
+  /** False: no approval, participants or conflict request is ever made. */
+  enabled: boolean;
+  /** Refresh interval of my approval on PRs I review. */
+  reviewRefreshMs: number;
+  /** Refresh interval of approvals and conflicts on PRs I authored. */
+  mergeRefreshMs: number;
 }
 
 export interface PrSnapshot {
@@ -61,6 +92,17 @@ export interface PrSnapshot {
   repo: RepoRef;
   pr: PullRequest;
   role: Role;
+  /**
+   * What I did as a reviewer. Undefined for authored PRs (never asked) and whenever
+   * Bitbucket has not told yet (list payloads omit `participants`; lookup pending or failed).
+   */
+  review?: MyReview;
+  /** Authored PRs only: the rule in force for this repository; undefined when merge-ready is off for it. */
+  mergeRule?: MergeRule;
+  /** Authored PRs only: the approval rule's verdict; undefined when off or unknown. */
+  mergeReadiness?: MergeReadiness;
+  /** Authored PRs only: undefined means "unknown", never "no conflict". */
+  conflict?: ConflictState;
   comments: PullRequestComment[];
   /** More comments exist on Bitbucket than were fetched. */
   commentsTruncated: boolean;
@@ -129,6 +171,8 @@ export type DiscoveryStatus =
 
 export interface PollResult {
   activity: NewActivity;
+  /** PRs I authored that became ready to merge in this poll (each is announced once). */
+  mergeReady: string[];
   nearLimit: boolean;
   signedInAs: BitbucketUser;
 }
@@ -137,10 +181,19 @@ export interface PollResult {
 export const REVIEWER_LOOKUP_RETRY_MS = 5 * 60_000;
 
 /**
- * At most this many per-PR lookups (for the reviewer role) are made in one poll; the
- * rest wait for the next poll. Results are cached until the PR's `updated_on` moves.
+ * At most this many conflict checks are made in one poll (authored PRs only); the rest
+ * wait for the next poll.
+ */
+export const MAX_CONFLICT_CHECKS_PER_POLL = 15;
+
+/**
+ * At most this many per-PR lookups (reviewer role, my approval, approvals on my own PRs)
+ * are made in one poll; the rest wait for the next poll.
  */
 export const MAX_REVIEWER_LOOKUPS_PER_POLL = 25;
+
+/** A refresh that failed keeps the earlier answer for this many refresh intervals, then it becomes unknown. */
+export const STALE_ANSWER_INTERVALS = 3;
 
 interface SourceResult {
   spec: PrSourceSpec;
@@ -150,10 +203,43 @@ interface SourceResult {
   report: SourceReport;
 }
 
-/** `known`: Bitbucket answered; `failed`: the lookup did not give an answer (retried later). */
-type ReviewerCacheEntry =
-  | { state: 'known'; updatedOn: string; isReviewer: boolean }
+/**
+ * Per-PR lookup answer. `known`: Bitbucket answered at `fetchedAt` (`participants` is
+ * undefined when the payload lacked it). `failed`: no answer (retried at `retryAt`).
+ * A PR I review or author is asked again after its refresh interval even when
+ * `updated_on` did not move (whether approving bumps it is unverified); a failed refresh
+ * waits until `retryAfter`.
+ */
+type DetailCacheEntry =
+  | {
+      state: 'known';
+      updatedOn: string;
+      isReviewer: boolean;
+      participants?: Participant[];
+      fetchedAt: number;
+      retryAfter?: number;
+    }
   | { state: 'failed'; updatedOn: string; retryAt: number };
+
+/**
+ * `state` undefined: no answer yet (`fetchedAt` 0, retried at `retryAfter`). Conflicts
+ * usually appear when the destination branch moves, which need not change the PR
+ * (unverified), so the answer is also refreshed over time.
+ */
+interface ConflictCacheEntry {
+  updatedOn: string;
+  state?: ConflictState;
+  fetchedAt: number;
+  retryAfter?: number;
+}
+
+type ResolvedPr = MergedPr & {
+  role: Role;
+  review?: MyReview;
+  mergeRule?: MergeRule;
+  mergeReadiness?: MergeReadiness;
+  conflict?: ConflictState;
+};
 
 interface LookupTally {
   made: number;
@@ -163,6 +249,8 @@ interface LookupTally {
   failed: number;
   /** Waiting: over the cap, or a failed lookup not yet due for a retry. */
   deferred: number;
+  /** PRs whose role is known but whose `participants` are not (shown anyway, without approval status). */
+  participantsUnknown: number;
 }
 
 /**
@@ -180,7 +268,11 @@ export class PollEngine {
   private results = new Map<string, SourceResult>();
   private prCache = new Map<string, PrSnapshot>();
   /** Reviewer-role answers from per-PR lookups, valid while `updatedOn` is unchanged. */
-  private reviewerCache = new Map<string, ReviewerCacheEntry>();
+  private detailCache = new Map<string, DetailCacheEntry>();
+  /** Git conflict answers for my authored PRs, valid while `updatedOn` is unchanged and until `refreshAt`. */
+  private conflictCache = new Map<string, ConflictCacheEntry>();
+  /** Answers fetched before this time are asked again (manual refresh, view reveal, focus). */
+  private expireBefore = 0;
   private reviewerChecksPending = 0;
   private reports: SourceReport[] = [];
   private discovery: DiscoveryStatus = { state: 'off', reason: 'disabled' };
@@ -222,6 +314,20 @@ export class PollEngine {
     return this.reviewerChecksPending;
   }
 
+  /**
+   * People seen on the tracked PRs (participants and reviewers of looked-up PRs, and PR
+   * authors), without me; what the "configure merge rules" command offers.
+   */
+  getKnownPeople(): KnownPerson[] {
+    const participants = [...this.detailCache.values()].flatMap((entry) =>
+      entry.state === 'known' ? (entry.participants ?? []).map((p) => p.user) : [],
+    );
+    const authors = this.snapshots.flatMap((s) =>
+      s.prs.flatMap((p) => (p.pr.author ? [p.pr.author] : [])),
+    );
+    return collectKnownPeople([...participants, ...authors], this.store.identity);
+  }
+
   findPr(key: string): PrSnapshot | undefined {
     for (const snapshot of this.snapshots) {
       const found = snapshot.prs.find((p) => p.key === key);
@@ -237,7 +343,9 @@ export class PollEngine {
     this.snapshots = [];
     this.results.clear();
     this.prCache.clear();
-    this.reviewerCache.clear();
+    this.detailCache.clear();
+    this.conflictCache.clear();
+    this.expireBefore = 0;
     this.reviewerChecksPending = 0;
     this.reports = [];
     this.discovery = { state: 'off', reason: 'disabled' };
@@ -255,6 +363,42 @@ export class PollEngine {
     if (refreshWorkspaces) {
       await this.directory.clear();
     }
+  }
+
+  /**
+   * Makes approval and conflict answers older than `minAgeMs` due again on the next poll
+   * (manual refresh: 0; sidebar revealed or window focused: a couple of minutes), and
+   * forgets pending retry delays. The per-poll caps still apply; the rest follows on the
+   * next polls.
+   */
+  expireStatus(minAgeMs: number): void {
+    this.expireBefore = this.now().getTime() - minAgeMs;
+    for (const entry of this.detailCache.values()) {
+      if (entry.state === 'known') {
+        delete entry.retryAfter;
+      }
+    }
+    for (const entry of this.conflictCache.values()) {
+      delete entry.retryAfter;
+    }
+  }
+
+  /**
+   * Whether an answer that can change over time (`intervalMs` defined) must be fetched
+   * again: after its retry delay, when forced by `expireStatus`, or when the interval passed.
+   */
+  private isDue(
+    entry: { fetchedAt: number; retryAfter?: number },
+    intervalMs: number | undefined,
+  ): boolean {
+    if (intervalMs === undefined) {
+      return false;
+    }
+    const now = this.now().getTime();
+    if (entry.retryAfter !== undefined && now < entry.retryAfter) {
+      return false;
+    }
+    return entry.fetchedAt < this.expireBefore || now - entry.fetchedAt >= intervalMs;
   }
 
   async pollOnce(signal?: AbortSignal): Promise<PollResult> {
@@ -299,6 +443,8 @@ export class PollEngine {
     const reports = new Map([...results.values()].map((r) => [r.spec.scope, r.report]));
     const resolved = await this.resolveRoles(merged, me, config, reports, signal);
     requests += resolved.tally.made;
+    const conflicts = await this.attachConflicts(resolved.prs, config, signal);
+    requests += conflicts.made;
     this.logReports(plan.specs, reports);
 
     const { prs, observed, commentRequests } = await this.loadComments(resolved.prs, signal);
@@ -315,6 +461,7 @@ export class PollEngine {
     this.prCache = new Map(prs.map((p) => [p.key, p]));
     this.snapshots = this.buildSnapshots(plan.specs, results, prs);
     this.discovery = this.withWorkspaceErrors(plan.discovery, results);
+    const mergeReady = this.trackMergeReady(prs);
     await this.store.flush();
     this.hasCompletedPoll = true;
     this.log.info(
@@ -325,7 +472,8 @@ export class PollEngine {
         `${Date.now() - startedAt} ms`,
     );
     this.log.info(describeLookups(resolved.tally));
-    return { activity, nearLimit: this.source.lastRateLimit.nearLimit, signedInAs: me };
+    this.log.info(`Conflict checks: made=${conflicts.made}, unknown=${conflicts.unknown}`);
+    return { activity, mergeReady, nearLimit: this.source.lastRateLimit.nearLimit, signedInAs: me };
   }
 
   private async resolveIdentity(signal?: AbortSignal): Promise<BitbucketUser> {
@@ -456,9 +604,14 @@ export class PollEngine {
 
   /**
    * Settles `needsLookup` PRs with `GET .../pullrequests/{id}` (the only payload that
-   * carries `reviewers`), at most MAX_REVIEWER_LOOKUPS_PER_POLL per poll. An answer is
-   * cached per `updated_on`; a lookup that gave no answer is retried after
-   * REVIEWER_LOOKUP_RETRY_MS instead of being remembered as "not a reviewer". Returns the
+   * carries `reviewers` and `participants`), at most MAX_REVIEWER_LOOKUPS_PER_POLL per
+   * poll. The same lookup gives `participants` for PRs whose role is already known and
+   * that need them (status dots on): PRs I review (my approval) and, when the merge-ready
+   * rule is on, PRs I authored. An answer is cached per `updated_on` and, for those PRs,
+   * asked again after the refresh interval; a lookup that gave no answer is retried after
+   * REVIEWER_LOOKUP_RETRY_MS instead of being remembered as "not a reviewer", and an
+   * earlier approval list is trusted for at most STALE_ANSWER_INTERVALS intervals. A PR
+   * whose role is known is shown even while its `participants` are unknown. Returns the
    * PRs whose role is known and wanted.
    */
   private async resolveRoles(
@@ -467,9 +620,9 @@ export class PollEngine {
     config: PollConfig,
     reports: Map<string, SourceReport>,
     signal?: AbortSignal,
-  ): Promise<{ prs: (MergedPr & { role: Role })[]; tally: LookupTally }> {
-    const prs: (MergedPr & { role: Role })[] = [];
-    const nextCache = new Map<string, ReviewerCacheEntry>();
+  ): Promise<{ prs: ResolvedPr[]; tally: LookupTally }> {
+    const prs: ResolvedPr[] = [];
+    const nextCache = new Map<string, DetailCacheEntry>();
     const tally: LookupTally = {
       made: 0,
       cached: 0,
@@ -477,26 +630,86 @@ export class PollEngine {
       notReviewer: 0,
       failed: 0,
       deferred: 0,
+      participantsUnknown: 0,
+    };
+    const { statusDots, mergePolicy } = config;
+    const wantsParticipants = (role: Role, repo: RepoRef): boolean =>
+      statusDots.enabled && (role === 'reviewer' || mergeRuleFor(mergePolicy, repo) !== undefined);
+    /** Refresh interval of an answer; undefined: it only changes with `updated_on`. */
+    const intervalFor = (
+      role: Role | undefined,
+      isReviewer: boolean,
+      repo: RepoRef,
+    ): number | undefined => {
+      if (!statusDots.enabled) {
+        return undefined;
+      }
+      if (role === 'author') {
+        return mergeRuleFor(mergePolicy, repo) ? statusDots.mergeRefreshMs : undefined;
+      }
+      return role === 'reviewer' || isReviewer ? statusDots.reviewRefreshMs : undefined;
+    };
+    const resolved = (
+      entry: MergedPr,
+      role: Role,
+      participants: Participant[] | undefined,
+    ): ResolvedPr => {
+      if (!participants && wantsParticipants(role, entry.repo)) {
+        tally.participantsUnknown += 1;
+      }
+      const detail = { participants, author: entry.pr.author };
+      const review = role === 'reviewer' ? myReviewState(detail, me) : undefined;
+      const rule = role === 'author' ? mergeRuleFor(mergePolicy, entry.repo) : undefined;
+      const readiness = rule
+        ? mergeReadiness(detail, me, rule, mergePolicy.requiredOnlyWhenReviewer)
+        : undefined;
+      return {
+        ...entry,
+        role,
+        ...(review ? { review } : {}),
+        ...(rule ? { mergeRule: rule } : {}),
+        ...(readiness ? { mergeReadiness: readiness } : {}),
+      };
     };
 
     for (const entry of merged) {
-      if (entry.role !== 'needsLookup') {
-        if (config.includeRoles.includes(entry.role)) {
-          prs.push({ ...entry, role: entry.role });
+      const knownRole = entry.role === 'needsLookup' ? undefined : entry.role;
+      if (knownRole) {
+        if (!config.includeRoles.includes(knownRole)) {
+          continue;
         }
-        continue;
+        const listed = entry.pr.participants?.length ? entry.pr.participants : undefined;
+        if (listed || !wantsParticipants(knownRole, entry.repo)) {
+          prs.push(resolved(entry, knownRole, listed));
+          continue;
+        }
       }
-      const report = reports.get(entry.scopes[0] ?? '');
-      const cached = this.reviewerCache.get(entry.key);
-      const fresh = cached?.updatedOn === entry.pr.updatedOn ? cached : undefined;
+      /** No answer (yet): a PR with a known role is shown without approval data, others stay hidden. */
+      const unanswered = (kind: 'failed' | 'deferred'): void => {
+        if (knownRole) {
+          prs.push(resolved(entry, knownRole, undefined));
+        } else {
+          tally[kind] += 1;
+        }
+      };
 
-      let answer: ReviewerCacheEntry | undefined;
+      const report = reports.get(entry.scopes[0] ?? '');
+      const cached = this.detailCache.get(entry.key);
+      const sameVersion = cached?.updatedOn === entry.pr.updatedOn ? cached : undefined;
+      const interval =
+        sameVersion?.state === 'known'
+          ? intervalFor(knownRole, sameVersion.isReviewer, entry.repo)
+          : undefined;
+      const due = sameVersion?.state === 'known' && this.isDue(sameVersion, interval);
+      const fresh = due ? undefined : sameVersion;
+
+      let answer: Extract<DetailCacheEntry, { state: 'known' }>;
       if (fresh?.state === 'known') {
         tally.cached += 1;
         answer = fresh;
       } else if (fresh?.state === 'failed' && this.now().getTime() < fresh.retryAt) {
         nextCache.set(entry.key, fresh);
-        tally.deferred += 1;
+        unanswered('deferred');
         continue;
       } else if (tally.made >= MAX_REVIEWER_LOOKUPS_PER_POLL) {
         if (cached?.state === 'known') {
@@ -504,7 +717,7 @@ export class PollEngine {
           nextCache.set(entry.key, cached);
           answer = cached;
         } else {
-          tally.deferred += 1;
+          unanswered('deferred');
           continue;
         }
       } else {
@@ -512,24 +725,39 @@ export class PollEngine {
         if (report) {
           report.lookups += 1;
         }
-        answer = await this.lookupReviewer(entry, me, signal);
-        if (answer.state === 'failed') {
-          tally.failed += 1;
+        const looked = await this.lookupDetail(entry, me, signal);
+        if (looked.state === 'known') {
+          tally[looked.isReviewer ? 'asReviewer' : 'notReviewer'] += 1;
+          answer = looked;
+        } else {
           if (report) {
             report.lookupFailures += 1;
           }
-          nextCache.set(entry.key, answer);
-          continue;
+          if (sameVersion?.state === 'known') {
+            // Only a refresh failed: keep the earlier answer (trusted for a while) and retry soon.
+            answer = {
+              ...sameVersion,
+              retryAfter: this.now().getTime() + REVIEWER_LOOKUP_RETRY_MS,
+            };
+          } else {
+            nextCache.set(entry.key, looked);
+            unanswered('failed');
+            continue;
+          }
         }
-        tally[answer.isReviewer ? 'asReviewer' : 'notReviewer'] += 1;
       }
       nextCache.set(entry.key, answer);
-      if (answer.isReviewer) {
-        prs.push({ ...entry, role: 'reviewer' });
+      const role = knownRole ?? (answer.isReviewer ? 'reviewer' : undefined);
+      if (role) {
+        const staleAfter = intervalFor(knownRole, answer.isReviewer, entry.repo);
+        const trusted =
+          staleAfter === undefined ||
+          this.now().getTime() - answer.fetchedAt < STALE_ANSWER_INTERVALS * staleAfter;
+        prs.push(resolved(entry, role, trusted ? answer.participants : undefined));
       }
     }
 
-    this.reviewerCache = nextCache;
+    this.detailCache = nextCache;
     this.reviewerChecksPending = tally.deferred + tally.failed;
     if (this.reviewerChecksPending > 0) {
       this.log.warn(
@@ -540,14 +768,14 @@ export class PollEngine {
     return { prs, tally };
   }
 
-  private async lookupReviewer(
+  private async lookupDetail(
     entry: MergedPr,
     me: BitbucketUser,
     signal?: AbortSignal,
-  ): Promise<ReviewerCacheEntry> {
+  ): Promise<DetailCacheEntry> {
     const { updatedOn } = entry.pr;
-    const failed = (reason: string): ReviewerCacheEntry => {
-      this.log.warn(`Reviewer lookup for ${entry.key} gave no answer: ${reason}`);
+    const failed = (reason: string): DetailCacheEntry => {
+      this.log.warn(`Lookup for ${entry.key} gave no answer: ${reason}`);
       return {
         state: 'failed',
         updatedOn,
@@ -556,13 +784,17 @@ export class PollEngine {
     };
     try {
       const detail = await this.source.getPullRequest(entry.repo, entry.pr.id, signal);
-      if (!detail?.reviewers) {
+      // Only a PR of undetermined role needs `reviewers` to be settled.
+      if (!detail || (entry.role === 'needsLookup' && !detail.reviewers)) {
         return failed('the response had no reviewers field');
       }
+      const participants = detail.participants?.length ? detail.participants : undefined;
       return {
         state: 'known',
         updatedOn,
-        isReviewer: detail.reviewers.some((r) => isSameUser(r, me)),
+        isReviewer: detail.reviewers?.some((r) => isSameUser(r, me)) ?? false,
+        ...(participants ? { participants } : {}),
+        fetchedAt: this.now().getTime(),
       };
     } catch (error) {
       if (isApiError(error) && (error.kind === 'notFound' || error.kind === 'forbidden')) {
@@ -570,6 +802,118 @@ export class PollEngine {
       }
       throw error;
     }
+  }
+
+  /**
+   * Adds the git conflict state to my authored PRs (and only those; nothing with status
+   * dots off), one `mergeability/checks` request per PR, cached per `updated_on` and asked
+   * again after the merge refresh interval, at most MAX_CONFLICT_CHECKS_PER_POLL per poll.
+   * A check that cannot answer (403, 404, 5xx, unexpected payload, or a 429 of this
+   * endpoint) leaves the state unknown and is retried later; an earlier answer is trusted
+   * for at most STALE_ANSWER_INTERVALS intervals. It never fails the poll. Auth, network
+   * and timeout errors propagate.
+   */
+  private async attachConflicts(
+    prs: ResolvedPr[],
+    config: PollConfig,
+    signal?: AbortSignal,
+  ): Promise<{ made: number; unknown: number }> {
+    const next = new Map<string, ConflictCacheEntry>();
+    let made = 0;
+    let unknown = 0;
+    if (!config.statusDots.enabled) {
+      this.conflictCache = next;
+      return { made, unknown };
+    }
+    const interval = config.statusDots.mergeRefreshMs;
+    let rateLimited = false;
+
+    for (const pr of prs) {
+      if (pr.role !== 'author') {
+        continue;
+      }
+      const { updatedOn } = pr.pr;
+      const cached = this.conflictCache.get(pr.key);
+      const sameVersion = cached?.updatedOn === updatedOn ? cached : undefined;
+      let entry = sameVersion && !this.isDue(sameVersion, interval) ? sameVersion : undefined;
+      if (!entry) {
+        if (rateLimited || made >= MAX_CONFLICT_CHECKS_PER_POLL) {
+          entry = sameVersion; // stale but same version: better than nothing
+        } else {
+          made += 1;
+          const checked = await this.checkConflict(pr, signal);
+          rateLimited = checked.rateLimited;
+          entry = checked.failed
+            ? {
+                updatedOn,
+                fetchedAt: sameVersion?.fetchedAt ?? 0,
+                ...(sameVersion?.state ? { state: sameVersion.state } : {}),
+                retryAfter: this.now().getTime() + REVIEWER_LOOKUP_RETRY_MS,
+              }
+            : { updatedOn, state: checked.state, fetchedAt: this.now().getTime() };
+        }
+      }
+      if (entry) {
+        next.set(pr.key, entry);
+      }
+      const trusted =
+        entry?.state !== undefined &&
+        this.now().getTime() - entry.fetchedAt < STALE_ANSWER_INTERVALS * interval;
+      if (entry?.state && trusted) {
+        pr.conflict = entry.state;
+      } else {
+        unknown += 1;
+      }
+    }
+    this.conflictCache = next;
+    return { made, unknown };
+  }
+
+  private async checkConflict(
+    pr: ResolvedPr,
+    signal?: AbortSignal,
+  ): Promise<
+    | { failed: false; state: ConflictState; rateLimited: false }
+    | { failed: true; rateLimited: boolean }
+  > {
+    try {
+      const state = await this.source.getConflictState(pr.repo, pr.pr.id, signal);
+      return state
+        ? { failed: false, state, rateLimited: false }
+        : { failed: true, rateLimited: false };
+    } catch (error) {
+      if (
+        isApiError(error) &&
+        ['notFound', 'forbidden', 'rateLimited', 'server', 'badResponse'].includes(error.kind)
+      ) {
+        this.log.warn(
+          `Conflict check for ${pr.key} gave no answer: ${error.kind} (HTTP ${error.status ?? '?'})`,
+        );
+        return { failed: true, rateLimited: error.kind === 'rateLimited' };
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Folds this poll's merge-ready judgements into the state and returns the PRs that just
+   * became ready (see `nextMergeReadyMark`). Runs on every poll, whatever the notification
+   * settings, so enabling notifications later does not announce what was ready before.
+   */
+  private trackMergeReady(prs: PrSnapshot[]): string[] {
+    const announce: string[] = [];
+    for (const snapshot of prs) {
+      const verdict = mergeVerdict(snapshot);
+      if (!verdict) {
+        continue;
+      }
+      const step = nextMergeReadyMark(this.store.getMergeReadyMark(snapshot.key), verdict);
+      this.store.setMergeReadyMark(snapshot.key, step.mark);
+      if (step.alert) {
+        announce.push(snapshot.key);
+      }
+    }
+    return announce;
   }
 
   /** One INFO line per source: scope, outcome and how its PRs were classified. */
@@ -588,14 +932,24 @@ export class PollEngine {
   }
 
   private async loadComments(
-    merged: (MergedPr & { role: Role })[],
+    merged: ResolvedPr[],
     signal?: AbortSignal,
   ): Promise<{ prs: PrSnapshot[]; observed: ObservedPr[]; commentRequests: number }> {
     const prs: PrSnapshot[] = [];
     const observed: ObservedPr[] = [];
     let commentRequests = 0;
 
-    for (const { key, repo, pr, role, scopes } of merged) {
+    for (const {
+      key,
+      repo,
+      pr,
+      role,
+      review,
+      mergeRule,
+      mergeReadiness,
+      conflict,
+      scopes,
+    } of merged) {
       const known = this.store.getPr(key);
       const cached = this.prCache.get(key);
       const changed =
@@ -615,7 +969,18 @@ export class PollEngine {
         truncated = cached.commentsTruncated;
       }
 
-      prs.push({ key, repo, pr, role, comments, commentsTruncated: truncated });
+      prs.push({
+        key,
+        repo,
+        pr,
+        role,
+        ...(review ? { review } : {}),
+        ...(mergeRule ? { mergeRule } : {}),
+        ...(mergeReadiness ? { mergeReadiness } : {}),
+        ...(conflict ? { conflict } : {}),
+        comments,
+        commentsTruncated: truncated,
+      });
       observed.push({
         key,
         updatedOn: pr.updatedOn,
@@ -714,7 +1079,7 @@ function describeLookups(tally: LookupTally): string {
   return (
     `Reviewer lookups: made=${tally.made}, cached=${tally.cached}, ` +
     `reviewer=${tally.asReviewer}, notReviewer=${tally.notReviewer}, ` +
-    `failed=${tally.failed}, deferred=${tally.deferred}`
+    `failed=${tally.failed}, deferred=${tally.deferred}, participantsUnknown=${tally.participantsUnknown}`
   );
 }
 

@@ -4,6 +4,7 @@ import type { OutputChannelLogger } from '../util/outputChannelLogger';
 import { signIn, signOut } from './auth';
 import { diagnose } from './diagnose';
 import { markAllRead, markPrSeen, markRead, openInBitbucket } from './prActions';
+import { configureMergeRules } from './mergeRules';
 import { addRepository } from './repos';
 import { linkSession, openClaudeSession, unlinkSession } from './session';
 import type { SessionLaunchers } from './session';
@@ -37,6 +38,7 @@ export function registerCommands({ controller, launchers, log }: CommandDeps): v
     register('bitbucket-pr.openClaudeSession', (arg) =>
       openClaudeSession(controller, launchers, log, arg),
     ),
+    register('bitbucket-pr.configureMergeRules', () => configureMergeRules(controller)),
     register('bitbucket-pr.diagnose', () => diagnose(controller, log)),
     register('bitbucket-pr.showLog', () => log.show()),
   ];

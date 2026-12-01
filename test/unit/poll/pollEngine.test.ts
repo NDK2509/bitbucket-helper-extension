@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../../../src/api/errors';
+import type { ConflictState } from '../../../src/api/review';
 import type {
   Page,
   PullRequest,
@@ -10,9 +11,11 @@ import type {
 import { WorkspaceDirectory } from '../../../src/discovery/workspaceDirectory';
 import type { WorkspaceLister } from '../../../src/discovery/workspaceDirectory';
 import {
+  MAX_CONFLICT_CHECKS_PER_POLL,
   MAX_REVIEWER_LOOKUPS_PER_POLL,
   PollEngine,
   REVIEWER_LOOKUP_RETRY_MS,
+  STALE_ANSWER_INTERVALS,
 } from '../../../src/poll/pollEngine';
 import type { PollConfig, PollSource } from '../../../src/poll/pollEngine';
 import { StateStore } from '../../../src/state/stateStore';
@@ -39,6 +42,9 @@ class FakeSource implements PollSource {
   /** Answers for per-PR lookups, keyed `ws/repo#id`; defaults to the PR as listed. */
   details = new Map<string, PullRequest>();
   comments = new Map<string, PullRequestComment[]>();
+  /** Answers for conflict checks, keyed `ws/repo#id`; undefined means "could not tell". */
+  conflicts = new Map<string, ConflictState | undefined>();
+  conflictErrors = new Map<string, ApiError>();
   errors = new Map<string, ApiError>();
   nearLimit = false;
   calls: string[] = [];
@@ -73,6 +79,13 @@ class FakeSource implements PollSource {
       this.prs.get(`${repo.workspace}/${repo.slug}`)?.find((p) => p.id === prId)
     );
   }
+  async getConflictState(repo: RepoRef, prId: number) {
+    const key = `${repo.workspace}/${repo.slug}#${prId}`;
+    this.calls.push(`conflict:${key}`);
+    const error = this.conflictErrors.get(key);
+    if (error) throw error;
+    return this.conflicts.get(key);
+  }
   async listComments(repo: RepoRef, prId: number) {
     this.calls.push(`comments:${prId}`);
     return {
@@ -87,6 +100,24 @@ let lister: FakeLister;
 let memento: FakeMemento;
 let config: PollConfig;
 
+const NO_MERGE_POLICY: PollConfig['mergePolicy'] = {
+  enabled: false,
+  requiredOnlyWhenReviewer: false,
+  rule: { minApprovals: 0, requiredApprovers: [], anyOf: [] },
+  overrides: [],
+};
+const POLICY_ON: PollConfig['mergePolicy'] = {
+  enabled: true,
+  requiredOnlyWhenReviewer: false,
+  rule: { minApprovals: 1, requiredApprovers: [], anyOf: [] },
+  overrides: [],
+};
+const REFRESH_MS = 10 * 60_000;
+const STATUS_DOTS: PollConfig['statusDots'] = {
+  enabled: true,
+  reviewRefreshMs: REFRESH_MS,
+  mergeRefreshMs: REFRESH_MS,
+};
 const DISCOVERY_OFF: PollConfig['discovery'] = {
   enabled: false,
   includeWorkspaces: [],
@@ -114,6 +145,8 @@ beforeEach(() => {
     repositories: [REPO],
     includeRoles: ['author', 'reviewer'],
     discovery: DISCOVERY_OFF,
+    mergePolicy: NO_MERGE_POLICY,
+    statusDots: STATUS_DOTS,
   };
 });
 
@@ -532,10 +565,20 @@ describe('PollEngine reviewer role (Q-38: list payloads omit reviewers)', () => 
     expect(engine.unresolvedReviewerChecks).toBe(0);
   });
 
-  it('trusts a non-empty reviewers list without a lookup', async () => {
-    source.prs.set('ws/repo', [makePr(1, { author: ALICE, reviewers: [ME] })]);
-    await newEngine().pollOnce();
-    expect(source.calls.some((c) => c.startsWith('detail:'))).toBe(false);
+  it('trusts a non-empty reviewers list for the role; participants in the list need no lookup', async () => {
+    const participants = [{ user: ME, approved: true, changesRequested: false, isReviewer: true }];
+    source.prs.set('ws/repo', [
+      makePr(1, { author: ALICE, reviewers: [ME], participants }),
+      makePr(2, { author: ALICE, reviewers: [ME] }),
+    ]);
+    const engine = newEngine();
+    await engine.pollOnce();
+    // Only PR 2 is looked up (for my approval); both are shown as reviewer PRs.
+    expect(source.calls.filter((c) => c.startsWith('detail:'))).toEqual(['detail:ws/repo#2']);
+    expect(engine.getSnapshots()[0]?.prs.map((p) => [p.pr.id, p.role, p.review])).toEqual([
+      [1, 'reviewer', 'approved'],
+      [2, 'reviewer', undefined],
+    ]);
   });
 
   it('caches lookups until updated_on changes', async () => {
@@ -597,9 +640,7 @@ describe('PollEngine reviewer role (Q-38: list payloads omit reviewers)', () => 
     await engine.pollOnce();
     expect(engine.getSnapshots()[0]?.prs).toEqual([]);
     expect(engine.unresolvedReviewerChecks).toBe(1);
-    expect(testLogger.lines.some((l) => l.startsWith('WARN Reviewer lookup for ws/repo#1'))).toBe(
-      true,
-    );
+    expect(testLogger.lines.some((l) => l.startsWith('WARN Lookup for ws/repo#1'))).toBe(true);
     expect(engine.getSourceReports()[0]).toMatchObject({ lookups: 1, lookupFailures: 1 });
 
     // Not due yet: no new request.
@@ -674,15 +715,15 @@ describe('PollEngine source reports and diagnostics log', () => {
         asReviewer: 1,
         needsLookup: 1,
         filteredOut: 1,
-        lookups: 1,
+        lookups: 2, // PR 3 (role) and PR 4 (my approval)
         lookupFailures: 0,
       },
     ]);
     const lines = testLogger.lines.join('\n');
     expect(lines).toContain(
-      'Source ws/repo (repo): ok, listed=4, author=1, reviewer=1, needsLookup=1, filteredOut=1, lookups=1, lookupFailures=0',
+      'Source ws/repo (repo): ok, listed=4, author=1, reviewer=1, needsLookup=1, filteredOut=1, lookups=2, lookupFailures=0',
     );
-    expect(lines).toContain('Reviewer lookups: made=1, cached=0, reviewer=1, notReviewer=0');
+    expect(lines).toContain('Reviewer lookups: made=2, cached=0, reviewer=2, notReviewer=0');
   });
 
   it('records a 404 source with status and message, and warns', async () => {
@@ -717,5 +758,549 @@ describe('PollEngine source reports and diagnostics log', () => {
       filteredOut: 1,
       needsLookup: 0,
     });
+  });
+});
+
+describe('PollEngine approval state and merge readiness', () => {
+  const RIKAI = { uuid: '{rikai}', displayName: 'Rikai Thoan', nickname: 'Rikai.Thoan' };
+  const BOB = { uuid: '{bob}', displayName: 'Bob' };
+  const approved = (user: typeof ME, state = true) => ({
+    user,
+    approved: state,
+    changesRequested: false,
+    isReviewer: true,
+  });
+  const POLICY: PollConfig['mergePolicy'] = {
+    enabled: true,
+    requiredOnlyWhenReviewer: false,
+    rule: { minApprovals: 2, requiredApprovers: ['rikai.thoan'], anyOf: [] },
+    overrides: [],
+  };
+  let clock: Date;
+
+  function engineWithClock(): PollEngine {
+    clock = new Date('2026-11-30T10:00:00Z');
+    return new PollEngine(
+      source,
+      new StateStore(memento, testLogger),
+      () => config,
+      testLogger,
+      new WorkspaceDirectory(lister, memento, testLogger),
+      () => clock,
+    );
+  }
+  const later = (ms: number): void => {
+    clock = new Date(clock.getTime() + ms);
+  };
+  const listedReviewing = (id: number): PullRequest =>
+    makePr(id, { author: ALICE, reviewers: [ME] });
+
+  it('reads my approval from the lookup: approved, not yet, or unknown without participants', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1), listedReviewing(2), listedReviewing(3)]);
+    source.details.set(
+      'ws/repo#1',
+      makePr(1, {
+        author: ALICE,
+        reviewers: [ME, BOB],
+        participants: [approved(ME), approved(BOB, false)],
+      }),
+    );
+    source.details.set(
+      'ws/repo#2',
+      makePr(2, { author: ALICE, reviewers: [ME, BOB], participants: [approved(BOB)] }),
+    );
+    source.details.set('ws/repo#3', makePr(3, { author: ALICE, reviewers: [ME] }));
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs.map((p) => [p.pr.id, p.review])).toEqual([
+      [1, 'approved'],
+      [2, 'pending'],
+      [3, undefined],
+    ]);
+    expect(engine.unresolvedReviewerChecks).toBe(0); // unknown approval does not hide the PR
+  });
+
+  it('reports changes requested', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1)]);
+    source.details.set(
+      'ws/repo#1',
+      makePr(1, {
+        author: ALICE,
+        reviewers: [ME],
+        participants: [{ user: ME, approved: false, changesRequested: true, isReviewer: true }],
+      }),
+    );
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('changesRequested');
+  });
+
+  it('caches the approval per updated_on but refetches it after the refresh interval', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1)]);
+    const detail = (participants: ReturnType<typeof approved>[]) =>
+      makePr(1, { author: ALICE, reviewers: [ME, BOB], participants });
+    source.details.set('ws/repo#1', detail([approved(BOB), approved(ME, false)]));
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('pending');
+
+    source.details.set('ws/repo#1', detail([approved(BOB), approved(ME)]));
+    later(REFRESH_MS - 1000);
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('pending'); // cached
+    expect(source.calls.filter((c) => c === 'detail:ws/repo#1')).toHaveLength(1);
+
+    later(2000); // approved on Bitbucket without updated_on moving
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('approved');
+    expect(source.calls.filter((c) => c === 'detail:ws/repo#1')).toHaveLength(2);
+  });
+
+  it('keeps the earlier approval when a periodic refresh fails, and retries soon', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1)]);
+    source.details.set(
+      'ws/repo#1',
+      makePr(1, { author: ALICE, reviewers: [ME], participants: [approved(ME)] }),
+    );
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    vi.spyOn(source, 'getPullRequest').mockRejectedValueOnce(new ApiError('forbidden', 'no', 403));
+    later(REFRESH_MS + 1);
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('approved');
+    expect(engine.unresolvedReviewerChecks).toBe(0);
+  });
+
+  it('turns my approval unknown (never green) once refreshes kept failing, but keeps the PR', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1)]);
+    source.details.set(
+      'ws/repo#1',
+      makePr(1, { author: ALICE, reviewers: [ME], participants: [approved(ME)] }),
+    );
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    vi.spyOn(source, 'getPullRequest').mockRejectedValue(new ApiError('forbidden', 'no', 403));
+    for (let i = 0; i < STALE_ANSWER_INTERVALS; i += 1) {
+      later(REFRESH_MS + 1);
+      await engine.pollOnce();
+    }
+    expect(engine.getSnapshots()[0]?.prs.map((p) => [p.pr.id, p.review])).toEqual([[1, undefined]]);
+  });
+
+  it('refreshes approvals on expireStatus before the interval is over', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1)]);
+    const detail = (participants: ReturnType<typeof approved>[]) =>
+      makePr(1, { author: ALICE, reviewers: [ME], participants });
+    source.details.set('ws/repo#1', detail([approved(ME, false)]));
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    source.details.set('ws/repo#1', detail([approved(ME)]));
+    later(60_000);
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('pending');
+    engine.expireStatus(0); // manual refresh
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('approved');
+  });
+
+  it('shows a reviewer PR without a state when its lookup fails, instead of hiding it', async () => {
+    source.prs.set('ws/repo', [listedReviewing(1)]);
+    vi.spyOn(source, 'getPullRequest').mockRejectedValue(new ApiError('notFound', 'gone', 404));
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs.map((p) => [p.pr.id, p.review])).toEqual([[1, undefined]]);
+    expect(engine.unresolvedReviewerChecks).toBe(0);
+  });
+
+  it('judges my authored PR merge-ready: required approver plus one other, not me or the author', async () => {
+    config = { ...config, mergePolicy: POLICY };
+    source.prs.set('ws/repo', [makePr(1), makePr(2), makePr(3)]);
+    const withParticipants = (id: number, participants: ReturnType<typeof approved>[]) =>
+      source.details.set(`ws/repo#${id}`, makePr(id, { reviewers: [RIKAI, BOB], participants }));
+    withParticipants(1, [approved(RIKAI), approved(BOB), approved(ME)]);
+    withParticipants(2, [approved(RIKAI), approved(BOB, false)]); // nobody else approved
+    withParticipants(3, [approved(BOB), approved(RIKAI, false)]); // required approver missing
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs.map((p) => [p.pr.id, p.mergeReadiness?.ready])).toEqual([
+      [1, true],
+      [2, false],
+      [3, false],
+    ]);
+    expect(engine.getSnapshots()[0]?.prs[2]?.mergeReadiness).toMatchObject({
+      missingRequired: ['rikai.thoan'],
+      approvals: 1,
+    });
+  });
+
+  it('makes no lookup for authored PRs when the merge-ready rule is off', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(source.calls.some((c) => c.startsWith('detail:'))).toBe(false);
+    expect(engine.getSnapshots()[0]?.prs[0]?.mergeReadiness).toBeUndefined();
+  });
+
+  it('shows an authored PR without readiness when participants are unavailable', async () => {
+    config = { ...config, mergePolicy: POLICY };
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.details.set('ws/repo#1', makePr(1)); // no participants
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs).toHaveLength(1);
+    expect(engine.getSnapshots()[0]?.prs[0]?.mergeReadiness).toBeUndefined();
+  });
+});
+
+describe('PollEngine merge-ready rules, alerts and known people', () => {
+  const RIKAI = { uuid: '{rikai}', displayName: 'Rikai Thoan', nickname: 'Rikai.Thoan' };
+  const BOB = { uuid: '{bob}', displayName: 'Bob' };
+  const OTHER: RepoRef = { workspace: 'other', slug: 'repo2' };
+  const part = (user: typeof ME, approved: boolean, changesRequested = false) => ({
+    user,
+    approved,
+    changesRequested,
+    isReviewer: true,
+  });
+  const POLICY: PollConfig['mergePolicy'] = {
+    enabled: true,
+    requiredOnlyWhenReviewer: false,
+    rule: { minApprovals: 2, requiredApprovers: ['rikai.thoan'], anyOf: [] },
+    overrides: [],
+  };
+  const KEY1 = 'ws/repo#1';
+  let clock: Date;
+
+  function engineWithClock(): PollEngine {
+    clock = new Date('2026-11-30T10:00:00Z');
+    return new PollEngine(
+      source,
+      new StateStore(memento, testLogger),
+      () => config,
+      testLogger,
+      new WorkspaceDirectory(lister, memento, testLogger),
+      () => clock,
+    );
+  }
+  /** The next poll asks Bitbucket again for approvals and conflicts. */
+  async function pollFresh(engine: PollEngine): Promise<string[]> {
+    clock = new Date(clock.getTime() + 60_000);
+    engine.expireStatus(0);
+    return (await engine.pollOnce()).mergeReady;
+  }
+  const setApprovals = (participants: ReturnType<typeof part>[]): void => {
+    source.details.set(KEY1, makePr(1, { reviewers: [RIKAI, BOB], participants }));
+  };
+
+  beforeEach(() => {
+    config = { ...config, mergePolicy: POLICY };
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflicts.set(KEY1, 'clean');
+  });
+
+  it('applies the first matching per-repository rule and attaches the rule in force', async () => {
+    config = {
+      ...config,
+      repositories: [REPO, OTHER],
+      mergePolicy: {
+        ...POLICY,
+        overrides: [
+          { repo: 'ws/*', minApprovals: 1, requiredApprovers: [], anyOf: ['Bob'] },
+          { repo: '*/*', minApprovals: 5, requiredApprovers: [], anyOf: [] },
+        ],
+      },
+    };
+    source.prs.set('other/repo2', [makePr(1)]);
+    source.details.set('ws/repo#1', makePr(1, { participants: [part(BOB, true)] }));
+    source.details.set('other/repo2#1', makePr(1, { participants: [part(RIKAI, true)] }));
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    const byRepo = Object.fromEntries(
+      engine.getSnapshots().map((s) => [s.repo.workspace, s.prs[0]]),
+    );
+    expect(byRepo['ws']?.mergeRule).toMatchObject({
+      minApprovals: 1,
+      requiredApprovers: [],
+      anyOf: ['Bob'],
+    });
+    expect(byRepo['ws']?.mergeReadiness?.ready).toBe(true);
+    expect(byRepo['other']?.mergeRule?.minApprovals).toBe(5);
+    expect(byRepo['other']?.mergeReadiness).toMatchObject({ ready: false, approvals: 1 });
+  });
+
+  it('uses the global rule where no override matches, and makes no lookup where one turns the rule off', async () => {
+    config = {
+      ...config,
+      repositories: [REPO, OTHER],
+      mergePolicy: {
+        ...POLICY,
+        overrides: [{ repo: 'other/*', minApprovals: 0, requiredApprovers: [], anyOf: [] }],
+      },
+    };
+    source.prs.set('other/repo2', [makePr(1)]);
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    expect(source.calls.filter((c) => c.startsWith('detail:'))).toEqual(['detail:ws/repo#1']);
+    const other = engine.getSnapshots().find((s) => s.repo.workspace === 'other')?.prs[0];
+    expect(other).toBeDefined();
+    expect(other).not.toHaveProperty('mergeRule');
+    expect(other).not.toHaveProperty('mergeReadiness');
+    expect(engine.getSnapshots().find((s) => s.repo.workspace === 'ws')?.prs[0]?.mergeRule).toEqual(
+      POLICY.rule,
+    );
+  });
+
+  it('does not announce a PR that is already merge-ready when first seen', async () => {
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    const engine = engineWithClock();
+    expect((await engine.pollOnce()).mergeReady).toEqual([]);
+    expect(await pollFresh(engine)).toEqual([]);
+  });
+
+  it('announces the PR once when it becomes ready, and again only after it stopped being ready', async () => {
+    setApprovals([part(RIKAI, true), part(BOB, false)]);
+    const engine = engineWithClock();
+    expect((await engine.pollOnce()).mergeReady).toEqual([]); // judged not ready: armed
+
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    expect(await pollFresh(engine)).toEqual([KEY1]);
+    expect(await pollFresh(engine)).toEqual([]); // same approvals: not repeated
+
+    setApprovals([part(RIKAI, true), part(BOB, false, true)]); // changes requested
+    expect(await pollFresh(engine)).toEqual([]);
+    setApprovals([part(RIKAI, true), part(BOB, true)]); // same approvers again
+    expect(await pollFresh(engine)).toEqual([KEY1]);
+  });
+
+  it('does not repeat after a restart: the mark is persisted', async () => {
+    setApprovals([part(RIKAI, true), part(BOB, false)]);
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    expect(await pollFresh(engine)).toEqual([KEY1]);
+
+    const restarted = engineWithClock(); // same storage, fresh memory
+    expect((await restarted.pollOnce()).mergeReady).toEqual([]);
+    setApprovals([part(RIKAI, true), part(BOB, false)]);
+    expect(await pollFresh(restarted)).toEqual([]);
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    expect(await pollFresh(restarted)).toEqual([KEY1]);
+  });
+
+  it('re-arms on a conflict and never announces while the conflict state is unknown', async () => {
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    const engine = engineWithClock();
+    await engine.pollOnce(); // ready at first sight: baselined
+    source.conflicts.set(KEY1, 'conflicts');
+    expect(await pollFresh(engine)).toEqual([]); // not ready: armed
+    source.conflicts.set(KEY1, 'clean');
+    expect(await pollFresh(engine)).toEqual([KEY1]);
+  });
+
+  it('does not announce a draft, nor when approvals could not be read', async () => {
+    source.prs.set('ws/repo', [makePr(1, { draft: true })]);
+    setApprovals([part(RIKAI, true), part(BOB, false)]);
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    expect(await pollFresh(engine)).toEqual([]);
+
+    source.details.set(KEY1, makePr(1)); // no participants: unknown
+    expect(await pollFresh(engine)).toEqual([]);
+  });
+
+  it('announces nothing when merge-ready is off', async () => {
+    config = { ...config, mergePolicy: { ...POLICY, enabled: false } };
+    setApprovals([part(RIKAI, true), part(BOB, true)]);
+    const engine = engineWithClock();
+    expect((await engine.pollOnce()).mergeReady).toEqual([]);
+    expect(await pollFresh(engine)).toEqual([]);
+  });
+
+  it('lists the people seen on tracked PRs, without me', async () => {
+    setApprovals([part(RIKAI, true), part(BOB, false), part(ME, false)]);
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    expect(engine.getKnownPeople().map((p) => p.identifier)).toEqual(['Bob', 'Rikai.Thoan']);
+  });
+});
+
+describe('PollEngine conflict checks', () => {
+  let clock: Date;
+  function engineWithClock(): PollEngine {
+    clock = new Date('2026-11-30T10:00:00Z');
+    return new PollEngine(
+      source,
+      new StateStore(memento, testLogger),
+      () => config,
+      testLogger,
+      new WorkspaceDirectory(lister, memento, testLogger),
+      () => clock,
+    );
+  }
+  const conflictCalls = (): string[] => source.calls.filter((c) => c.startsWith('conflict:'));
+
+  it('checks only my authored PRs and records conflicts, clean and unknown separately', async () => {
+    source.prs.set('ws/repo', [
+      makePr(1),
+      makePr(2),
+      makePr(3),
+      makePr(4, { author: ALICE, reviewers: [ME] }),
+    ]);
+    source.conflicts.set('ws/repo#1', 'conflicts');
+    source.conflicts.set('ws/repo#2', 'clean');
+    source.conflicts.set('ws/repo#3', undefined);
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs.map((p) => [p.pr.id, p.conflict])).toEqual([
+      [1, 'conflicts'],
+      [2, 'clean'],
+      [3, undefined],
+      [4, undefined],
+    ]);
+    expect(conflictCalls()).toEqual([
+      'conflict:ws/repo#1',
+      'conflict:ws/repo#2',
+      'conflict:ws/repo#3',
+    ]);
+  });
+
+  it('caches per updated_on, refetches after the refresh interval, and on a changed PR', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflicts.set('ws/repo#1', 'clean');
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    later(REFRESH_MS - 1000);
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(1);
+
+    source.conflicts.set('ws/repo#1', 'conflicts'); // the destination moved
+    later(2000);
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(2);
+    expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBe('conflicts');
+
+    source.prs.set('ws/repo', [makePr(1, { updatedOn: '2026-12-01T00:00:00Z' })]);
+    source.conflicts.set('ws/repo#1', 'clean'); // the author pushed a fix
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(3);
+    expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBe('clean');
+  });
+
+  function later(ms: number): void {
+    clock = new Date(clock.getTime() + ms);
+  }
+
+  it('degrades to unknown on 403/404/5xx/429 without failing the poll, and retries later', async () => {
+    source.prs.set('ws/repo', [makePr(1), makePr(2)]);
+    source.conflicts.set('ws/repo#1', 'conflicts');
+    source.conflictErrors.set('ws/repo#1', new ApiError('rateLimited', 'slow', 429));
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs.map((p) => p.conflict)).toEqual([undefined, undefined]);
+    expect(conflictCalls()).toEqual(['conflict:ws/repo#1']); // stops after a 429
+
+    source.conflictErrors.clear();
+    later(REVIEWER_LOOKUP_RETRY_MS + 1);
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBe('conflicts');
+    for (const kind of ['forbidden', 'notFound', 'server', 'badResponse'] as const) {
+      source.conflictErrors.set('ws/repo#1', new ApiError(kind, 'x', 500));
+      later(REFRESH_MS + 1);
+      await engine.pollOnce();
+      // A failed refresh of the same version keeps the earlier answer for a while.
+      expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBe('conflicts');
+      source.conflictErrors.clear();
+      later(REFRESH_MS + 1);
+      await engine.pollOnce(); // a successful refresh resets the clock
+    }
+  });
+
+  it('turns an answer unknown once refreshes kept failing for several intervals', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflicts.set('ws/repo#1', 'conflicts');
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    source.conflictErrors.set('ws/repo#1', new ApiError('server', 'down', 503));
+    for (let i = 0; i < STALE_ANSWER_INTERVALS; i += 1) {
+      later(REFRESH_MS + 1);
+      await engine.pollOnce();
+    }
+    expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBeUndefined();
+  });
+
+  it('asks again on expireStatus (manual refresh, reveal) only for answers older than the minimum age', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflicts.set('ws/repo#1', 'clean');
+    const engine = engineWithClock();
+    await engine.pollOnce();
+    later(60_000);
+    engine.expireStatus(2 * 60_000); // answer is 1 min old: stays
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(1);
+    source.conflicts.set('ws/repo#1', 'conflicts');
+    later(2 * 60_000);
+    engine.expireStatus(2 * 60_000); // now 3 min old: asked again
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(2);
+    expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBe('conflicts');
+    later(1000);
+    engine.expireStatus(0); // manual refresh: always
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(3);
+  });
+
+  it('makes no conflict, participants or approval request when status dots are off', async () => {
+    config = {
+      ...config,
+      statusDots: { ...STATUS_DOTS, enabled: false },
+      mergePolicy: { ...POLICY_ON, rule: { ...POLICY_ON.rule, requiredApprovers: ['x'] } },
+    };
+    source.prs.set('ws/repo', [makePr(1), makePr(2, { author: ALICE, reviewers: [ME] })]);
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(source.calls.filter((c) => /^(conflict|detail):/.test(c))).toEqual([]);
+    expect(engine.getSnapshots()[0]?.prs.map((p) => p.pr.id)).toEqual([1, 2]);
+  });
+
+  it('still checks conflicts but not authored approvals when only the merge-ready rule is off', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflicts.set('ws/repo#1', 'conflicts');
+    const engine = newEngine(); // NO_MERGE_POLICY: rule off
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(1);
+    expect(source.calls.some((c) => c.startsWith('detail:'))).toBe(false);
+  });
+
+  it('does not claim a conflict state for a PR whose first check fails', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflictErrors.set('ws/repo#1', new ApiError('server', 'boom', 500));
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.conflict).toBeUndefined();
+  });
+
+  it('propagates authentication and network errors', async () => {
+    source.prs.set('ws/repo', [makePr(1)]);
+    source.conflictErrors.set('ws/repo#1', new ApiError('auth', 'bad', 401));
+    await expect(newEngine().pollOnce()).rejects.toMatchObject({ kind: 'auth' });
+  });
+
+  it('caps checks per poll and finishes on later polls', async () => {
+    const total = MAX_CONFLICT_CHECKS_PER_POLL + 3;
+    source.prs.set(
+      'ws/repo',
+      Array.from({ length: total }, (_, i) => makePr(i + 1)),
+    );
+    for (let i = 1; i <= total; i += 1) {
+      source.conflicts.set(`ws/repo#${i}`, 'clean');
+    }
+    const engine = newEngine();
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(MAX_CONFLICT_CHECKS_PER_POLL);
+    await engine.pollOnce();
+    expect(conflictCalls()).toHaveLength(total);
+    expect(engine.getSnapshots()[0]?.prs.every((p) => p.conflict === 'clean')).toBe(true);
   });
 });

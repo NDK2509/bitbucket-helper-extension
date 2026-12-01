@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { mapComment, mapPullRequest, mapWorkspaceAccess } from '../../../src/api/mappers';
+import {
+  mapComment,
+  mapConflictState,
+  mapPullRequest,
+  mapUser,
+  mapWorkspaceAccess,
+} from '../../../src/api/mappers';
 
 describe('mapPullRequest', () => {
   const base = {
@@ -89,5 +95,108 @@ describe('mapUser via mapPullRequest', () => {
     });
     expect(pr?.author).toEqual({ uuid: '{a}', accountId: '1:a', displayName: 'A' });
     expect(pr?.reviewers).toEqual([{ uuid: '1:b', accountId: '1:b', displayName: 'B' }]);
+  });
+});
+
+describe('participants and nickname', () => {
+  const base = { id: 1, updated_on: 't' };
+
+  it('maps participants (user, approved, state) and leaves them undefined when absent', () => {
+    const pr = mapPullRequest({
+      ...base,
+      participants: [
+        {
+          user: { uuid: '{a}', display_name: 'A' },
+          role: 'REVIEWER',
+          approved: true,
+          state: 'approved',
+        },
+        {
+          user: { uuid: '{b}', display_name: 'B' },
+          role: 'REVIEWER',
+          approved: false,
+          state: 'changes_requested',
+        },
+        {
+          user: { uuid: '{c}', display_name: 'C' },
+          role: 'PARTICIPANT',
+          approved: false,
+          state: null,
+        },
+        { user: { uuid: '{d}', display_name: 'D' }, state: 'approved' },
+        { role: 'REVIEWER' },
+      ],
+    });
+    expect(pr?.participants).toEqual([
+      {
+        user: { uuid: '{a}', displayName: 'A' },
+        approved: true,
+        changesRequested: false,
+        isReviewer: true,
+      },
+      {
+        user: { uuid: '{b}', displayName: 'B' },
+        approved: false,
+        changesRequested: true,
+        isReviewer: true,
+      },
+      {
+        user: { uuid: '{c}', displayName: 'C' },
+        approved: false,
+        changesRequested: false,
+        isReviewer: false,
+      },
+      {
+        user: { uuid: '{d}', displayName: 'D' },
+        approved: true,
+        changesRequested: false,
+        isReviewer: false,
+      },
+    ]);
+    expect(mapPullRequest(base)?.participants).toBeUndefined();
+  });
+
+  it('keeps the nickname next to the display name', () => {
+    expect(mapUser({ uuid: '{r}', display_name: 'Rikai Thoan', nickname: 'Rikai.Thoan' })).toEqual({
+      uuid: '{r}',
+      displayName: 'Rikai Thoan',
+      nickname: 'Rikai.Thoan',
+    });
+  });
+});
+
+describe('mapConflictState', () => {
+  const checks = (...values: object[]) => ({ values });
+
+  it('reads the git_mergeability_check: FAILED/conflicts and PASSED/clean', () => {
+    expect(
+      mapConflictState(
+        checks(
+          { type: 'pullrequest_state_check', status: 'PASSED' },
+          { type: 'git_mergeability_check', status: 'FAILED', reason: 'conflicts', blocking: true },
+        ),
+      ),
+    ).toBe('conflicts');
+    expect(
+      mapConflictState(
+        checks({ type: 'git_mergeability_check', status: 'PASSED', reason: 'clean' }),
+      ),
+    ).toBe('clean');
+  });
+
+  it('says nothing for UNKNOWN, PENDING, SKIPPED, merge_impossible, a missing check or junk', () => {
+    for (const body of [
+      checks({ type: 'git_mergeability_check', status: 'UNKNOWN' }),
+      checks({ type: 'git_mergeability_check', status: 'PENDING' }),
+      checks({ type: 'git_mergeability_check', status: 'SKIPPED' }),
+      checks({ type: 'git_mergeability_check', status: 'FAILED', reason: 'merge_impossible' }),
+      checks({ type: 'pullrequest_state_check', status: 'PASSED' }),
+      checks(),
+      {},
+      null,
+      'x',
+    ]) {
+      expect(mapConflictState(body)).toBeUndefined();
+    }
   });
 });

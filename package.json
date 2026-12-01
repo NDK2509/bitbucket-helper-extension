@@ -2,7 +2,7 @@
   "name": "bitbucket-pr-assistant",
   "displayName": "Bitbucket PR Assistant",
   "description": "Polls Bitbucket Cloud for new pull requests and review comments (in watched repositories and, with discovery, across all your workspaces), shows them in a sidebar, and reopens the Claude Code session behind a PR to fix comments.",
-  "version": "0.1.6",
+  "version": "0.1.9",
   "publisher": "local-dev",
   "license": "UNLICENSED",
   "private": true,
@@ -40,6 +40,38 @@
     }
   },
   "contributes": {
+    "colors": [
+      {
+        "id": "bitbucketPr.statusDot.red",
+        "description": "Status dot: unread comments from other people.",
+        "defaults": {
+          "dark": "charts.red",
+          "light": "charts.red",
+          "highContrast": "charts.red",
+          "highContrastLight": "charts.red"
+        }
+      },
+      {
+        "id": "bitbucketPr.statusDot.yellow",
+        "description": "Status dot: new, awaiting your review, or merge conflict.",
+        "defaults": {
+          "dark": "charts.yellow",
+          "light": "charts.yellow",
+          "highContrast": "charts.yellow",
+          "highContrastLight": "charts.yellow"
+        }
+      },
+      {
+        "id": "bitbucketPr.statusDot.green",
+        "description": "Status dot: you approved, or your pull request is ready to merge.",
+        "defaults": {
+          "dark": "charts.green",
+          "light": "charts.green",
+          "highContrast": "charts.green",
+          "highContrastLight": "charts.green"
+        }
+      }
+    ],
     "viewsContainers": {
       "activitybar": [
         {
@@ -152,6 +184,12 @@
         "category": "Bitbucket PR"
       },
       {
+        "command": "bitbucket-pr.configureMergeRules",
+        "title": "Configure Merge-Ready Rules",
+        "category": "Bitbucket PR",
+        "icon": "$(checklist)"
+      },
+      {
         "command": "bitbucket-pr.diagnose",
         "title": "Diagnose",
         "category": "Bitbucket PR"
@@ -224,6 +262,11 @@
           "command": "bitbucket-pr.diagnose",
           "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
           "group": "overflow@4"
+        },
+        {
+          "command": "bitbucket-pr.configureMergeRules",
+          "when": "view == bitbucketPr.pullRequests",
+          "group": "overflow@0"
         }
       ],
       "view/item/context": [
@@ -360,6 +403,115 @@
           ],
           "uniqueItems": true,
           "markdownDescription": "Show pull requests where you are the author and/or a reviewer."
+        },
+        "bitbucketPr.statusDots.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a coloured status dot on each pull request: **red** = unread comments from other people, **yellow** = new, awaiting your review, or (your own PR) a merge conflict, **green** = you approved (or your own PR is ready to merge). Turning this off also stops the extra requests the dots need (approvals, conflicts)."
+        },
+        "bitbucketPr.statusDots.style": {
+          "type": "string",
+          "enum": [
+            "dot",
+            "shape"
+          ],
+          "default": "dot",
+          "markdownDescription": "`dot`: a filled circle in the status colour. `shape`: a different glyph per status (check, warning, error) for colour-blind users. Tooltips are the same."
+        },
+        "bitbucketPr.statusDots.reviewRefreshMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 2,
+          "markdownDescription": "Minutes between checks of your own approval on pull requests you review (one request per such pull request). Approving in the browser may not change the pull request's update time, so it shows within this interval, or at once on **Refresh**."
+        },
+        "bitbucketPr.mergeReady.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show a green dot (and a notification, see `#bitbucketPr.mergeReady.notify#`) on pull requests you authored once the merge-ready rule is satisfied. When off, your own pull requests never turn green and no approval request is made for them. The merge conflict (yellow) check is controlled by `#bitbucketPr.statusDots.enabled#`."
+        },
+        "bitbucketPr.mergeReady.minApprovals": {
+          "type": "number",
+          "default": 2,
+          "minimum": 0,
+          "maximum": 20,
+          "scope": "application",
+          "markdownDescription": "How many approvals a pull request **you authored** needs before it counts as ready to merge (green dot and notification). It is a **total**: it counts everyone who approved except you and the author, **including** the people in `#bitbucketPr.mergeReady.requiredApprovers#`. If it is lower than the number of required approvers, that number is used. \"Changes requested\" never counts and blocks it. User settings only. Run **Bitbucket PR: Configure Merge-Ready Rules** to set it from a picker."
+        },
+        "bitbucketPr.mergeReady.requiredApprovers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "Rikai.Thoan"
+          ],
+          "uniqueItems": true,
+          "scope": "application",
+          "markdownDescription": "People who must **all** have approved before a pull request **you authored** is ready to merge (green dot and notification). They also count towards `#bitbucketPr.mergeReady.minApprovals#`. Each entry is matched case-insensitively against the approver's nickname, display name, Atlassian account id or uuid; blanks and duplicates are ignored. User settings only (a workspace cannot change it). Leave empty to require nobody in particular. **Bitbucket PR: Configure Merge-Ready Rules** lets you pick people already seen on your pull requests."
+        },
+        "bitbucketPr.mergeReady.minOtherApprovals": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0,
+          "maximum": 20,
+          "markdownDescription": "**Deprecated** (see `#bitbucketPr.mergeReady.minApprovals#`). Approvals needed from anyone beyond the required approvers. Used only when `minApprovals` is not set: the total is then the number of required approvers plus this value.",
+          "markdownDeprecationMessage": "**Deprecated:** use `#bitbucketPr.mergeReady.minApprovals#` (a total that includes the required approvers). Only read while `minApprovals` is not set, as `required approvers + minOtherApprovals`.",
+          "deprecationMessage": "Deprecated: use bitbucketPr.mergeReady.minApprovals (a total that includes the required approvers)."
+        },
+        "bitbucketPr.mergeReady.requiredOnlyWhenReviewer": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "When on, a required approver who is not a reviewer of a pull request is not required for that pull request. Off: they are always required."
+        },
+        "bitbucketPr.mergeReady.rules": {
+          "type": "array",
+          "default": [],
+          "scope": "application",
+          "items": {
+            "type": "object",
+            "required": [
+              "repo"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "repo": {
+                "type": "string",
+                "markdownDescription": "Repository as `workspace/repo`. `*` matches any characters except `/`, `?` one character. Case-insensitive, e.g. `acme/*` or `*/web-*`."
+              },
+              "minApprovals": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 20,
+                "markdownDescription": "Total approvals (required approvers included). Omitted: the global value."
+              },
+              "requiredApprovers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "markdownDescription": "People who must all have approved. Omitted: the global list. `[]` means nobody in particular."
+              },
+              "anyOf": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "markdownDescription": "At least one of these people must have approved (counts towards the total). Omitted or empty: no such condition."
+              }
+            }
+          },
+          "markdownDescription": "Per-repository merge-ready rules. The **first** entry whose `repo` matches wins; repositories matching none use `minApprovals` and `requiredApprovers`. An entry with `minApprovals: 0` and no people turns merge-ready off for its repositories. Example: `{ \"repo\": \"acme/*\", \"minApprovals\": 3, \"requiredApprovers\": [\"Rikai.Thoan\"], \"anyOf\": [\"Ann\", \"Bo\"] }`. User settings only."
+        },
+        "bitbucketPr.mergeReady.notify": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show one notification when a pull request you authored becomes ready to merge (the rule is satisfied, no merge conflict, not a draft), with **Open in browser**. Shown once per pull request until it stops being ready (for example changes requested or approvals reset). Silenced by `#bitbucketPr.notifications#` = `off` or `commentsOnly`. Pull requests already ready when first seen are not announced."
+        },
+        "bitbucketPr.mergeReady.refreshMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 2,
+          "markdownDescription": "Minutes between approval and merge-conflict checks of pull requests you authored (two requests per pull request). Conflicts can appear without the pull request changing, so this interval is what keeps them current."
         },
         "bitbucketPr.claude.command": {
           "type": "string",

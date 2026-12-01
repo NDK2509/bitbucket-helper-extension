@@ -101,3 +101,17 @@ export function parseOpenInMode(value: unknown): OpenInMode {
 export function parseSeedMode(value: unknown): SeedMode {
   return value === 'argument' || value === 'clipboard' || value === 'none' ? value : 'terminalText';
 }
+
+export type StatusDotStyle = 'dot' | 'shape';
+
+/** Unknown values fall back to the plain coloured dot. */
+export function parseStatusDotStyle(value: unknown): StatusDotStyle {
+  return value === 'shape' ? 'shape' : 'dot';
+}
+
+/** Whole minutes, at least `min`; anything else falls back to the default. */
+export function parseRefreshMinutes(value: unknown, fallback: number, min = 2): number {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(Math.max(Math.floor(value), min), 24 * 60)
+    : fallback;
+}

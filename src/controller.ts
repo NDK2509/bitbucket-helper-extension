@@ -5,19 +5,24 @@ import { isApiError } from './api/errors';
 import type { CredentialSecret, BitbucketUser } from './api/types';
 import type { CredentialStore } from './auth/credentialStore';
 import { discoveryEnabled, explicitRepositories } from './config/parse';
+import type { StatusDotStyle } from './config/parse';
+import { selfRequiredIssues } from './config/mergeRules';
 import type { Settings, SettingsReader } from './config/settings';
 import { DiscoveryNotices } from './discoveryNotices';
 import { WorkspaceDirectory } from './discovery/workspaceDirectory';
 import { PollEngine } from './poll/pollEngine';
 import { PollScheduler } from './poll/scheduler';
 import type { PollOutcome } from './poll/scheduler';
-import { summarizeActivity } from './poll/summary';
+import { mergeReadyMessage, mergeReadyNotificationsOn, summarizeActivity } from './poll/summary';
 import { LinkStore, resolveSessionLink } from './session/link';
 import { StateStore } from './state/stateStore';
 import type { NewActivity } from './state/types';
 import type { Logger } from './util/logger';
 import { buildTree } from './views/treeModel';
 import type { PollProblem, TreeNode } from './views/treeModel';
+
+/** Approval and conflict answers younger than this are not refetched when the view is revealed. */
+export const STATUS_REVEAL_MIN_AGE_MS = 2 * 60_000;
 
 /**
  * Owns the runtime objects (client, engine, scheduler, state) and exposes what the UI
@@ -58,6 +63,12 @@ export class Controller implements vscode.Disposable {
         return {
           repositories: explicitRepositories(s.discovery.mode, s.repositories),
           includeRoles: s.includeRoles,
+          mergePolicy: s.mergeReady,
+          statusDots: {
+            enabled: s.statusDots.enabled,
+            reviewRefreshMs: s.statusDots.reviewRefreshMinutes * 60_000,
+            mergeRefreshMs: s.mergeReady.refreshMinutes * 60_000,
+          },
           discovery: {
             enabled: discoveryEnabled(s.discovery.mode),
             includeWorkspaces: s.discovery.includeWorkspaces,
@@ -132,10 +143,24 @@ export class Controller implements vscode.Disposable {
     if (!this.signedIn) {
       return;
     }
+    this.engine.expireStatus(0); // approvals and conflicts are asked again, whatever their age
     await vscode.window.withProgress(
       { location: { viewId: 'bitbucketPr.pullRequests' }, title: 'Refreshing pull requests' },
       () => this.scheduler.refresh(),
     );
+  }
+
+  /**
+   * The sidebar was revealed or the window regained focus after a while: approvals and
+   * conflicts older than `STATUS_REVEAL_MIN_AGE_MS` are asked again (debounced like a
+   * manual refresh), so an approval made in the browser shows up quickly.
+   */
+  refreshStatusOnReturn(): void {
+    if (!this.signedIn || !this.settings.read().statusDots.enabled) {
+      return;
+    }
+    this.engine.expireStatus(STATUS_REVEAL_MIN_AGE_MS);
+    void this.scheduler.refresh();
   }
 
   /** Re-probes discovery with a fresh workspace list, then polls (command: rescan). */
@@ -180,11 +205,27 @@ export class Controller implements vscode.Disposable {
       sourceReports: this.engine.getSourceReports(),
       read: this.store,
       hideResolved: settings.hideResolved,
+      statusDotsEnabled: settings.statusDots.enabled,
+      mergeRuleIssues: this.mergeRuleIssues(settings),
       isLinked: (prKey) => this.hasLink(prKey),
       linkTitle: (prKey) => this.links.get(prKey)?.title,
       ...(this.problem ? { problem: this.problem } : {}),
       ...(this.lastUpdated ? { lastUpdated: this.lastUpdated } : {}),
     });
+  }
+
+  /** Problems with the merge-ready rule settings, including ones only the signed-in identity reveals. */
+  private mergeRuleIssues(settings: Settings): string[] {
+    return settings.mergeReady.enabled
+      ? [
+          ...settings.mergeReady.issues,
+          ...selfRequiredIssues(settings.mergeReady, this.store.identity),
+        ]
+      : [];
+  }
+
+  dotStyle(): StatusDotStyle {
+    return this.settings.read().statusDots.style;
   }
 
   unreadTotal(): number {
@@ -212,6 +253,7 @@ export class Controller implements vscode.Disposable {
       await this.updateContextKeys();
       this.changed.fire();
       this.notify(result.activity);
+      this.notifyMergeReady(result.mergeReady);
       this.notices.afterPoll(this.engine.getDiscoveryStatus());
       return { ok: true, nearLimit: result.nearLimit };
     } catch (error) {
@@ -294,6 +336,36 @@ export class Controller implements vscode.Disposable {
         return vscode.commands.executeCommand('bitbucket-pr.openClaudeSession', {
           prKey: singleKey,
         });
+      }
+      return undefined;
+    });
+  }
+
+  /**
+   * One toast for the PRs I authored that just became ready to merge (the engine reports
+   * each once). It is shown whether or not the sidebar is visible: the dot may be out of sight.
+   */
+  private notifyMergeReady(prKeys: string[]): void {
+    const { mergeReady, notifications } = this.settings.read();
+    if (prKeys.length === 0 || !mergeReadyNotificationsOn(notifications, mergeReady.notify)) {
+      return;
+    }
+    const prs = prKeys.flatMap((key) => {
+      const snapshot = this.engine.findPr(key);
+      return snapshot ? [{ key, id: snapshot.pr.id, title: snapshot.pr.title }] : [];
+    });
+    const message = mergeReadyMessage(prs);
+    const [only] = prs;
+    if (!message || !only) {
+      return;
+    }
+    const actions = prs.length === 1 ? ['Open in browser', 'Dismiss'] : ['Show', 'Dismiss'];
+    void vscode.window.showInformationMessage(message, ...actions).then((choice) => {
+      if (choice === 'Open in browser') {
+        return vscode.commands.executeCommand('bitbucket-pr.openInBitbucket', { prKey: only.key });
+      }
+      if (choice === 'Show') {
+        return vscode.commands.executeCommand('workbench.view.extension.bitbucketPr');
       }
       return undefined;
     });

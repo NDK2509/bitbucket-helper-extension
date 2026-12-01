@@ -11,6 +11,8 @@ import type {
 import { buildThreads } from '../poll/threads';
 import type { CommentThread } from '../poll/threads';
 import { oneLine } from '../util/text';
+import { prStatus, prStatusLines, prStatusReasons } from './prStatus';
+import type { PrStatus } from './prStatus';
 
 export type ProblemKind = 'auth' | 'rateLimited' | 'offline' | 'other';
 
@@ -41,6 +43,12 @@ export type TreeNode =
       unread: boolean;
       linked: boolean;
       draft: boolean;
+      /** Colour of the status dot; undefined when nothing applies. */
+      status?: PrStatus;
+      /** Screen-reader text: the title plus the reasons, without colour words. */
+      accessibilityLabel: string;
+      /** A command offered as a link at the end of the tooltip (the "change rule" footer). */
+      tooltipCommand?: { commandId: string; label: string };
       htmlUrl?: string;
     })
   | (TreeNodeBase & {
@@ -73,6 +81,10 @@ export interface TreeModelInput {
   snapshots: RepoSnapshot[];
   read: ReadView;
   hideResolved: boolean;
+  /** `bitbucketPr.statusDots.enabled`; false renders no dots and no status text. */
+  statusDotsEnabled?: boolean;
+  /** Problems with the merge-ready rule settings; shown as one warning row that opens the rule editor. */
+  mergeRuleIssues?: string[];
   isLinked: (prKey: string) => boolean;
   /** Title of the linked Claude Code session, when known (manual links made from the picker). */
   linkTitle?: (prKey: string) => string | undefined;
@@ -125,6 +137,7 @@ export function buildTree(input: TreeModelInput): TreeNode[] {
   }
 
   nodes.push(...discoveryProblemNodes(input.discovery));
+  nodes.push(...mergeRuleIssueNodes(input));
 
   for (const snapshot of input.snapshots) {
     if (snapshot.error) {
@@ -248,6 +261,26 @@ function emptyResultNode(input: TreeModelInput, shownPrs: number): StatusNode | 
   };
 }
 
+/** One warning row for a misconfigured merge-ready rule; clicking it opens the rule editor. */
+function mergeRuleIssueNodes(input: TreeModelInput): StatusNode[] {
+  const issues = input.mergeRuleIssues ?? [];
+  const [first] = issues;
+  if (first === undefined || input.statusDotsEnabled === false) {
+    return [];
+  }
+  return [
+    {
+      type: 'status',
+      id: 'status:mergeRule',
+      label: `Merge-ready rule needs attention (${issues.length})`,
+      description: oneLine(first, 110),
+      tooltip: `${issues.map((issue) => oneLine(issue, 300)).join('\n')}\nClick to configure the rule.`,
+      icon: 'warning',
+      commandId: 'bitbucket-pr.configureMergeRules',
+    },
+  ];
+}
+
 /** Warnings and hints about discovery itself (scope missing, no workspaces, per-workspace errors). */
 function discoveryProblemNodes(discovery: DiscoveryStatus | undefined): StatusNode[] {
   if (discovery?.state === 'unavailable') {
@@ -308,6 +341,18 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
   const prUnread = input.read.isPrUnread(key);
   const unreadTotal = unreadComments + (prUnread ? 1 : 0);
   const unresolved = threads.filter((t) => !t.resolved).length;
+  const dots = input.statusDotsEnabled !== false;
+  const statusInput = {
+    role: snap.role,
+    draft: pr.draft,
+    review: snap.review,
+    mergeReadiness: snap.mergeReadiness,
+    mergeRule: snap.mergeRule,
+    conflict: snap.conflict,
+    unreadComments,
+    unseen: prUnread,
+  };
+  const status = dots ? prStatus(statusInput) : undefined;
 
   const visible = threads.filter(
     (t) => !input.hideResolved || !t.resolved || threadUnread(t, key, input.read),
@@ -344,6 +389,7 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
     description: parts.join(' · '),
     tooltip: [
       `${snap.repo.workspace}/${snap.repo.slug} #${pr.id}`,
+      ...(dots ? prStatusLines(statusInput) : []),
       `${pr.commentCount} comment(s), ${pr.taskCount} open task(s)`,
       pr.draft ? 'Draft' : undefined,
       linkTitle ? `Claude session: ${oneLine(linkTitle, 80)}` : undefined,
@@ -353,6 +399,14 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
     unread: prUnread,
     linked,
     draft: pr.draft,
+    ...(status ? { status } : {}),
+    ...(dots && snap.mergeRule
+      ? { tooltipCommand: { commandId: 'bitbucket-pr.configureMergeRules', label: 'change rule' } }
+      : {}),
+    accessibilityLabel: [
+      `#${pr.id} ${oneLine(pr.title, 100)}`,
+      ...(dots ? prStatusReasons(statusInput) : []),
+    ].join(', '),
     ...(pr.htmlUrl ? { htmlUrl: pr.htmlUrl } : {}),
     ...(children.length > 0 ? { children } : {}),
   };

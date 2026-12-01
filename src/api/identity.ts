@@ -22,3 +22,20 @@ export function isSameUser(
   }
   return a.accountId !== undefined && a.accountId !== '' && a.accountId === b.accountId;
 }
+
+/**
+ * Case-insensitive match of a configured identifier against the fields a user carries:
+ * display name, nickname, Atlassian account id, uuid (braces optional).
+ */
+export function matchesIdentifier(user: BitbucketUser, identifier: string): boolean {
+  const wanted = identifier.trim().toLowerCase();
+  if (wanted === '') {
+    return false;
+  }
+  return (
+    user.displayName.toLowerCase() === wanted ||
+    user.nickname?.toLowerCase() === wanted ||
+    user.accountId?.toLowerCase() === wanted ||
+    normalizeUuid(user.uuid) === normalizeUuid(wanted)
+  );
+}

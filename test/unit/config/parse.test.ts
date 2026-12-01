@@ -8,9 +8,11 @@ import {
   parseNotificationMode,
   parseRepoRef,
   parseOpenInMode,
+  parseRefreshMinutes,
   parseRepositories,
   parseRoles,
   parseSeedMode,
+  parseStatusDotStyle,
   parseWorkspaceSlugs,
 } from '../../../src/config/parse';
 
@@ -82,5 +84,22 @@ describe('discovery settings parsing', () => {
     expect(parseWorkspaceSlugs([' a ', 'A', 'b', '', 3, null])).toEqual(['a', 'b']);
     expect(parseWorkspaceSlugs('nope')).toEqual([]);
     expect(parseWorkspaceSlugs(undefined)).toEqual([]);
+  });
+});
+
+describe('status dot settings', () => {
+  it('accepts the shape style and falls back to dot', () => {
+    expect(parseStatusDotStyle('shape')).toBe('shape');
+    for (const other of ['dot', 'x', undefined, 3]) {
+      expect(parseStatusDotStyle(other)).toBe('dot');
+    }
+  });
+
+  it('floors refresh minutes at 2 and falls back on junk', () => {
+    expect(parseRefreshMinutes(10, 10)).toBe(10);
+    expect(parseRefreshMinutes(0, 10)).toBe(2);
+    expect(parseRefreshMinutes(7.9, 10)).toBe(7);
+    expect(parseRefreshMinutes('5', 10)).toBe(10);
+    expect(parseRefreshMinutes(undefined, 10)).toBe(10);
   });
 });

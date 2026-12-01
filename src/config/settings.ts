@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import type { MergePolicy } from '../api/mergeRule';
 import type { RepoRef } from '../api/types';
 import type { Role } from '../poll/pollEngine';
 import type { SeedMode } from '../session/launchPlan';
@@ -9,6 +10,8 @@ import {
   explicitRepositories,
   exceedsRequestBudget,
   parseDiscoveryMode,
+  parseRefreshMinutes,
+  parseStatusDotStyle,
   parseNotificationMode,
   parseOpenInMode,
   parseRepositories,
@@ -16,7 +19,8 @@ import {
   parseSeedMode,
   parseWorkspaceSlugs,
 } from './parse';
-import type { DiscoveryMode, NotificationMode } from './parse';
+import type { DiscoveryMode, NotificationMode, StatusDotStyle } from './parse';
+import { parseMergePolicy } from './mergeRules';
 
 export interface Settings {
   /** As configured; in mode `auto` they are ignored (see `explicitRepositories`). */
@@ -32,6 +36,20 @@ export interface Settings {
   notifications: NotificationMode;
   hideResolved: boolean;
   includeRoles: Role[];
+  statusDots: {
+    enabled: boolean;
+    style: StatusDotStyle;
+    /** Minutes between approval refreshes of PRs I review. */
+    reviewRefreshMinutes: number;
+  };
+  mergeReady: MergePolicy & {
+    /** Minutes between approval and conflict refreshes of PRs I authored. */
+    refreshMinutes: number;
+    /** Show a notification when one of my PRs becomes ready to merge. */
+    notify: boolean;
+    /** Problems with the rule settings (deprecated alias, clamped values, ignored entries). */
+    issues: string[];
+  };
   claude: {
     command: string;
     /** Where a linked session opens: the Claude Code extension's tab, or a terminal. */
@@ -53,6 +71,12 @@ function numberOr(
   return typeof value === 'number' && Number.isFinite(value)
     ? Math.min(Math.max(value, min), max)
     : fallback;
+}
+
+/** What the user wrote for a setting in any scope; undefined when only the contributed default applies. */
+function userValue(config: vscode.WorkspaceConfiguration, key: string): unknown {
+  const inspected = config.inspect<unknown>(key);
+  return inspected?.workspaceFolderValue ?? inspected?.workspaceValue ?? inspected?.globalValue;
 }
 
 /** Typed access to `bitbucketPr.*`. Warnings (invalid entries, clamping) are logged once. */
@@ -94,6 +118,15 @@ export class SettingsReader {
       notifications: parseNotificationMode(config.get<unknown>('notifications')),
       hideResolved: config.get<boolean>('hideResolved', true),
       includeRoles: parseRoles(config.get<unknown>('includeRoles')),
+      statusDots: {
+        enabled: config.get<boolean>('statusDots.enabled', true),
+        style: parseStatusDotStyle(config.get<unknown>('statusDots.style')),
+        reviewRefreshMinutes: parseRefreshMinutes(
+          config.get<unknown>('statusDots.reviewRefreshMinutes'),
+          10,
+        ),
+      },
+      mergeReady: this.readMergeReady(config),
       claude: {
         command: config.get<string>('claude.command', 'claude').trim() || 'claude',
         openIn: parseOpenInMode(config.get<unknown>('claude.openIn')),
@@ -104,6 +137,29 @@ export class SettingsReader {
           numberOr(config.get<unknown>('claude.sessionListLimit'), 200, 10, 2000),
         ),
       },
+    };
+  }
+
+  private readMergeReady(config: vscode.WorkspaceConfiguration): Settings['mergeReady'] {
+    const { policy, issues } = parseMergePolicy({
+      enabled: config.get<boolean>('mergeReady.enabled', true),
+      requiredOnlyWhenReviewer: config.get<boolean>('mergeReady.requiredOnlyWhenReviewer', false),
+      requiredApprovers: config.get<unknown>('mergeReady.requiredApprovers', ['Rikai.Thoan']),
+      minApprovals: userValue(config, 'mergeReady.minApprovals'),
+      minOtherApprovals: userValue(config, 'mergeReady.minOtherApprovals'),
+      rules: config.get<unknown>('mergeReady.rules'),
+    });
+    for (const issue of issues) {
+      if (!this.warnedInvalid.has(issue)) {
+        this.warnedInvalid.add(issue);
+        this.log.warn(issue);
+      }
+    }
+    return {
+      ...policy,
+      refreshMinutes: parseRefreshMinutes(config.get<unknown>('mergeReady.refreshMinutes'), 10),
+      notify: config.get<boolean>('mergeReady.notify', true),
+      issues,
     };
   }
 

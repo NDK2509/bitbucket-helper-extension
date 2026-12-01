@@ -11,6 +11,8 @@ export interface PrState {
   read: boolean;
   lastSeenAt: string;
   comments: Record<string, CommentState>;
+  /** Merge-ready bookkeeping (see `MergeReadyMark`); only for PRs I authored. */
+  mergeReady?: string[];
 }
 
 /** A baseline scope: an explicit repository (`ws/repo`) or a workspace query (`workspace:ws`). */

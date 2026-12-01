@@ -1,5 +1,30 @@
 import * as vscode from 'vscode';
+import type { StatusDotStyle } from '../config/parse';
+import type { PrStatus } from './prStatus';
 import type { TreeNode } from './treeModel';
+
+/**
+ * Status dots use contributed theme colours (defaults: the charts palette) so themes and
+ * users can override them. The `shape` style differs by glyph as well as hue, for
+ * colour-blind users.
+ */
+const DOT_COLOR: Record<PrStatus, string> = {
+  red: 'bitbucketPr.statusDot.red',
+  yellow: 'bitbucketPr.statusDot.yellow',
+  green: 'bitbucketPr.statusDot.green',
+};
+const SHAPE_ICON: Record<PrStatus, string> = {
+  red: 'error',
+  yellow: 'warning',
+  green: 'pass-filled',
+};
+
+function statusIcon(status: PrStatus, style: StatusDotStyle): vscode.ThemeIcon {
+  return new vscode.ThemeIcon(
+    style === 'shape' ? SHAPE_ICON[status] : 'circle-filled',
+    new vscode.ThemeColor(DOT_COLOR[status]),
+  );
+}
 
 const STATUS_ICONS: Record<Extract<TreeNode, { type: 'status' }>['icon'], vscode.ThemeIcon> = {
   info: new vscode.ThemeIcon('info'),
@@ -8,14 +33,31 @@ const STATUS_ICONS: Record<Extract<TreeNode, { type: 'status' }>['icon'], vscode
   sync: new vscode.ThemeIcon('sync'),
 };
 
-/** Maps the pure tree model to VS Code tree items. All text is plain (no Markdown trust). */
+function tooltipWithCommand(
+  text: string,
+  command: { commandId: string; label: string },
+): vscode.MarkdownString {
+  const markdown = new vscode.MarkdownString(undefined, false);
+  markdown.isTrusted = { enabledCommands: [command.commandId] };
+  markdown.appendText(text);
+  markdown.appendMarkdown(`\n\n[${command.label}](command:${command.commandId})`);
+  return markdown;
+}
+
+/**
+ * Maps the pure tree model to VS Code tree items. Text is plain, except that a tooltip with
+ * a `tooltipCommand` is a MarkdownString: its text is escaped, and only that one command
+ * may run from it.
+ */
 export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
   private roots: TreeNode[] = [];
+  private dotStyle: StatusDotStyle = 'dot';
 
-  setRoots(roots: TreeNode[]): void {
+  setRoots(roots: TreeNode[], dotStyle: StatusDotStyle): void {
     this.roots = roots;
+    this.dotStyle = dotStyle;
     this.changed.fire();
   }
 
@@ -36,7 +78,10 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
       item.description = node.description;
     }
     if (node.tooltip) {
-      item.tooltip = node.tooltip;
+      item.tooltip =
+        node.type === 'pr' && node.tooltipCommand
+          ? tooltipWithCommand(node.tooltip, node.tooltipCommand)
+          : node.tooltip;
     }
 
     switch (node.type) {
@@ -51,10 +96,12 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
         item.contextValue = 'group';
         break;
       case 'pr':
-        item.iconPath = new vscode.ThemeIcon(
-          node.draft ? 'git-pull-request-draft' : 'git-pull-request',
-          node.unread ? new vscode.ThemeColor('charts.blue') : undefined,
-        );
+        // A status dot replaces the PR icon (draft state stays in the tooltip); its meaning
+        // is spelled out in the tooltip and the accessibility label.
+        item.iconPath = node.status
+          ? statusIcon(node.status, this.dotStyle)
+          : new vscode.ThemeIcon(node.draft ? 'git-pull-request-draft' : 'git-pull-request');
+        item.accessibilityInformation = { label: node.accessibilityLabel };
         item.contextValue = node.linked ? 'prLinked' : 'pr';
         item.command = {
           command: 'bitbucket-pr.markPrSeen',

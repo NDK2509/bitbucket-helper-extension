@@ -1,7 +1,15 @@
 import { ApiError } from './errors';
 import { fetchTransport } from './http';
 import type { HttpResponse, HttpTransport } from './http';
-import { mapComment, mapPullRequest, mapRepository, mapUser, mapWorkspaceAccess } from './mappers';
+import {
+  mapComment,
+  mapConflictState,
+  mapPullRequest,
+  mapRepository,
+  mapUser,
+  mapWorkspaceAccess,
+} from './mappers';
+import type { ConflictState } from './review';
 import type {
   BitbucketUser,
   Page,
@@ -91,6 +99,22 @@ export class BitbucketClient {
   ): Promise<PullRequest | undefined> {
     const body = await this.getJson(`${this.repoUrl(repo)}/pullrequests/${prId}`, signal);
     return mapPullRequest(body);
+  }
+
+  /**
+   * Git conflict state of one PR from `GET .../pullrequests/{id}/mergeability/checks`
+   * (scope `read:pullrequest:bitbucket`); undefined when Bitbucket could not tell.
+   */
+  async getConflictState(
+    repo: RepoRef,
+    prId: number,
+    signal?: AbortSignal,
+  ): Promise<ConflictState | undefined> {
+    const body = await this.getJson(
+      `${this.repoUrl(repo)}/pullrequests/${prId}/mergeability/checks`,
+      signal,
+    );
+    return mapConflictState(body);
   }
 
   /**

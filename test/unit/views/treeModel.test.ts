@@ -48,6 +48,180 @@ const find = (nodes: TreeNode[], pred: (n: TreeNode) => boolean): TreeNode | und
   nodes.flatMap((n) => [n, ...find2(n)]).find(pred);
 const find2 = (n: TreeNode): TreeNode[] => (n.children ?? []).flatMap((c) => [c, ...find2(c)]);
 
+describe('buildTree status dots', () => {
+  const READY = {
+    ready: true,
+    missingRequired: [],
+    requiredApproved: ['Rikai.Thoan'],
+    anyOfApproved: [],
+    missingAnyOf: [],
+    approvals: 2,
+    approvalsNeeded: 2,
+    moreApprovalsNeeded: 0,
+    approverIds: ['bob', 'rikai'],
+    changesRequestedBy: [],
+    unmatched: [],
+  };
+  const RULE = { minApprovals: 2, requiredApprovers: ['Rikai.Thoan'], anyOf: [] };
+  const prNode = (nodes: TreeNode[]) => find(nodes, (n) => n.type === 'pr');
+  const withExtra = (
+    extra: object,
+    over: Partial<TreeModelInput> = {},
+    role: 'author' | 'reviewer' = 'author',
+    comments: ReturnType<typeof makeComment>[] = [],
+  ) =>
+    prNode(
+      buildTree(input({ snapshots: [snapshot([{ id: 1, role, extra, comments }])], ...over })),
+    );
+  const tooltipFirstLines = (node: TreeNode | undefined) => (node?.tooltip ?? '').split('\n');
+
+  it('marks unread co-worker comments red on my own PR and explains it in the tooltip', () => {
+    const node = withExtra(
+      {},
+      { read: { isPrUnread: () => false, isCommentUnread: () => true } },
+      'author',
+      [makeComment(10), makeComment(11)],
+    );
+    expect(node).toMatchObject({ status: 'red' });
+    expect(tooltipFirstLines(node)).toContain('Red dot - 2 unread comments');
+  });
+
+  it('clears the dot once everything is read', () => {
+    expect(withExtra({})).not.toHaveProperty('status');
+  });
+
+  it('marks a PR I approved green, and one I have not reviewed yet yellow', () => {
+    const approved = withExtra({ review: 'approved' }, {}, 'reviewer');
+    expect(approved).toMatchObject({ status: 'green' });
+    expect(tooltipFirstLines(approved)).toContain('Green dot - you approved this PR');
+    const pending = withExtra({ review: 'pending' }, {}, 'reviewer');
+    expect(pending).toMatchObject({ status: 'yellow' });
+    expect(tooltipFirstLines(pending)).toContain('Yellow dot - awaiting your review');
+  });
+
+  it('marks an unseen PR yellow', () => {
+    const node = withExtra({}, { read: { isPrUnread: () => true, isCommentUnread: () => false } });
+    expect(node).toMatchObject({ status: 'yellow' });
+    expect(tooltipFirstLines(node)).toContain('Yellow dot - new pull request');
+  });
+
+  it('marks a conflicting authored PR yellow and a merge-ready one green', () => {
+    const conflicted = withExtra({ conflict: 'conflicts' });
+    expect(conflicted).toMatchObject({ status: 'yellow' });
+    expect(tooltipFirstLines(conflicted)).toContain('Yellow dot - merge conflict');
+    const green = withExtra({ mergeReadiness: READY, conflict: 'clean' });
+    expect(green).toMatchObject({ status: 'green' });
+    expect(tooltipFirstLines(green)).toContain(
+      'Green dot - ready to merge: approved by Rikai.Thoan and 1 other',
+    );
+    expect(tooltipFirstLines(green)).toContain('Based on approvals and conflicts only');
+    const blocked = withExtra({ mergeReadiness: READY, conflict: 'conflicts' });
+    expect(blocked).toMatchObject({ status: 'yellow' });
+    expect(blocked?.tooltip).not.toContain('ready to merge:');
+  });
+
+  it('never goes green for a draft or on unknown conflict state or unknown approvals', () => {
+    const merge = { mergeReadiness: READY, conflict: 'clean' };
+    expect(withExtra(merge, {}, 'author')).toHaveProperty('status', 'green');
+    expect(withExtra({ ...merge, conflict: undefined })).not.toHaveProperty('status');
+    expect(withExtra({ conflict: 'clean' })).not.toHaveProperty('status');
+    const draft = prNode(
+      buildTree(
+        input({
+          snapshots: [
+            {
+              ...snapshot([{ id: 1, role: 'author', extra: merge }]),
+              prs: [
+                {
+                  ...snapshot([{ id: 1, role: 'author', extra: merge }]).prs[0]!,
+                  pr: makePr(1, { draft: true }),
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    expect(draft).not.toHaveProperty('status');
+  });
+
+  it('says when merge data is missing, only when the rule is on', () => {
+    expect(withExtra({ mergeRule: RULE })?.tooltip).toContain('Merge status not loaded yet');
+    expect(withExtra({})?.tooltip).not.toContain('not loaded');
+  });
+
+  it('states the rule in the tooltip and offers "change rule" only where a rule applies', () => {
+    const node = withExtra({ mergeRule: RULE, mergeReadiness: READY, conflict: 'clean' });
+    expect(node?.tooltip).toContain('Rule: 2 approvals incl. Rikai.Thoan');
+    expect(node).toMatchObject({
+      tooltipCommand: { commandId: 'bitbucket-pr.configureMergeRules', label: 'change rule' },
+    });
+    expect(withExtra({})).not.toHaveProperty('tooltipCommand');
+    expect(withExtra({ mergeRule: RULE }, { statusDotsEnabled: false })).not.toHaveProperty(
+      'tooltipCommand',
+    );
+    expect(withExtra({ review: 'pending' }, {}, 'reviewer')).not.toHaveProperty('tooltipCommand');
+  });
+
+  it('shows one warning row for rule problems that opens the rule editor', () => {
+    const row = (over: Partial<TreeModelInput>) =>
+      find(buildTree(input(over)), (n) => n.id === 'status:mergeRule');
+    expect(row({ mergeRuleIssues: ['A is wrong', 'B is wrong'] })).toMatchObject({
+      type: 'status',
+      icon: 'warning',
+      label: 'Merge-ready rule needs attention (2)',
+      description: 'A is wrong',
+      commandId: 'bitbucket-pr.configureMergeRules',
+    });
+    expect(row({ mergeRuleIssues: ['A is wrong', 'B is wrong'] })?.tooltip).toContain('B is wrong');
+    expect(row({ mergeRuleIssues: [] })).toBeUndefined();
+    expect(row({})).toBeUndefined();
+    expect(row({ mergeRuleIssues: ['A'], statusDotsEnabled: false })).toBeUndefined();
+  });
+
+  it('shows no dot and no status text when dots are off', () => {
+    const node = withExtra(
+      { review: 'pending' },
+      { statusDotsEnabled: false, read: { isPrUnread: () => true, isCommentUnread: () => true } },
+      'reviewer',
+      [makeComment(10)],
+    );
+    expect(node).not.toHaveProperty('status');
+    expect(node?.tooltip).not.toContain('dot');
+    expect(node?.tooltip).not.toContain('Review status');
+    expect((node as { accessibilityLabel: string }).accessibilityLabel).toBe('#1 PR 1');
+  });
+
+  it('gives screen readers the title and the reasons without colour words', () => {
+    const node = withExtra(
+      { conflict: 'conflicts' },
+      { read: { isPrUnread: () => false, isCommentUnread: () => true } },
+      'author',
+      [makeComment(10), makeComment(11)],
+    ) as { accessibilityLabel: string };
+    expect(node.accessibilityLabel).toBe('#1 PR 1, 2 unread comments, merge conflict');
+  });
+
+  it('renders a hostile title as one line of plain text', () => {
+    const node = buildTree(
+      input({
+        snapshots: [
+          {
+            ...snapshot([{ id: 1, role: 'author' }]),
+            prs: [
+              {
+                ...snapshot([{ id: 1, role: 'author' }]).prs[0]!,
+                pr: makePr(1, { title: '[x](command:evil)\n# h' }),
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(prNode(node)?.label).not.toContain('\n');
+  });
+});
+
 describe('buildTree', () => {
   it('returns nothing when signed out or without repositories (welcome content shows)', () => {
     expect(buildTree(input({ signedIn: false }))).toEqual([]);

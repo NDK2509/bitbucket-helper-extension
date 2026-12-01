@@ -145,6 +145,19 @@ describe('BitbucketClient', () => {
     expect(requests).toHaveLength(1);
   });
 
+  it('reads the conflict state from the mergeability checks endpoint', async () => {
+    const url = `${BASE}/repositories/ws/repo/pullrequests/9/mergeability/checks`;
+    const { instance, requests } = client({
+      [url]: {
+        body: {
+          values: [{ type: 'git_mergeability_check', status: 'FAILED', reason: 'conflicts' }],
+        },
+      },
+    });
+    expect(await instance.getConflictState(REPO, 9)).toBe('conflicts');
+    expect(requests.map((r) => r.url)).toEqual([url]);
+  });
+
   it('maps 403 on the workspace list to forbidden', async () => {
     const { instance } = client({ [`${BASE}/user/workspaces`]: { status: 403 } });
     expect(await kindOf(instance.listWorkspaces())).toBe('forbidden');

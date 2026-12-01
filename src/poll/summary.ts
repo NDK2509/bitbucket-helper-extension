@@ -1,3 +1,4 @@
+import { oneLine } from '../util/text';
 import type { NotificationMode } from '../config/parse';
 import type { NewActivity } from '../state/types';
 
@@ -44,4 +45,34 @@ export function summarizeActivity(
   const shown = parts.slice(0, 3).join(', ');
   const extra = parts.length > 3 ? ` and ${parts.length - 3} more` : '';
   return { message: `Bitbucket: ${shown}${extra}`, prKeys: [...prKeys] };
+}
+
+export interface MergeReadyPr {
+  id: number;
+  title: string;
+}
+
+/**
+ * The merge-ready notification is a pull-request event, so `commentsOnly` and `off`
+ * silence it, as does `bitbucketPr.mergeReady.notify = false`.
+ */
+export function mergeReadyNotificationsOn(mode: NotificationMode, notify: boolean): boolean {
+  return notify && (mode === 'all' || mode === 'prsOnly');
+}
+
+/** One PR: "PR #12 Title is ready to merge"; several: one line naming them (first three). */
+export function mergeReadyMessage(prs: readonly MergeReadyPr[]): string | undefined {
+  const [only] = prs;
+  if (!only) {
+    return undefined;
+  }
+  if (prs.length === 1) {
+    return `PR #${only.id} ${oneLine(only.title, 80)} is ready to merge`;
+  }
+  const named = prs
+    .slice(0, 3)
+    .map((pr) => `#${pr.id}`)
+    .join(', ');
+  const extra = prs.length > 3 ? ` and ${prs.length - 3} more` : '';
+  return `${prs.length} PRs are ready to merge: ${named}${extra}`;
 }
