@@ -45,19 +45,23 @@ function approvedBy(readiness: MergeReadiness): string {
 /**
  * Every reason a dot applies, strongest first (red, then yellow, then green). The first
  * one decides the dot; the others are listed as "Also" in the tooltip.
- * - red: unread comments from other people (any PR);
- * - yellow: the PR is unseen; a merge conflict (authored PRs); I review it and have
- *   neither approved nor requested changes (reviewer PRs);
+ * - red: unread comments from other people, except on a PR I review and approved: there
+ *   my approval wins and unread comments never turn the dot red (they are counted in the
+ *   green reason);
+ * - yellow: the PR is unseen (not on a PR I review and approved); a merge conflict (authored
+ *   PRs); I review it and have neither approved nor requested changes (reviewer PRs);
  * - green: an authored PR that is ready to merge (rule satisfied, conflict state known
  *   and clean, not a draft); a PR I review and approved.
  * Unknown data (approvals, conflict state) is never a reason: no yellow and no green from it.
  */
 function reasonsFor(input: PrStatusInput): Reason[] {
   const reasons: Reason[] = [];
-  if (input.unreadComments > 0) {
+  // A reviewer who approved is done with the PR: green wins over unread comments (user rule).
+  const approvedAsReviewer = input.role !== 'author' && input.review === 'approved';
+  if (input.unreadComments > 0 && !approvedAsReviewer) {
     reasons.push({ status: 'red', text: plural(input.unreadComments, 'unread comment') });
   }
-  if (input.unseen) {
+  if (input.unseen && !approvedAsReviewer) {
     reasons.push({ status: 'yellow', text: 'new pull request' });
   }
   if (input.role === 'author') {
@@ -71,7 +75,13 @@ function reasonsFor(input: PrStatusInput): Reason[] {
   } else if (input.review === 'pending') {
     reasons.push({ status: 'yellow', text: 'awaiting your review' });
   } else if (input.review === 'approved') {
-    reasons.push({ status: 'green', text: 'you approved this PR' });
+    reasons.push({
+      status: 'green',
+      text:
+        input.unreadComments > 0
+          ? `you approved; ${plural(input.unreadComments, 'unread comment')} not counted`
+          : 'you approved this PR',
+    });
   }
   return reasons;
 }
@@ -145,7 +155,11 @@ export function prStatusLines(input: PrStatusInput): string[] {
   } else if (input.review === 'changesRequested') {
     lines.push('You requested changes');
   } else if (input.review === undefined) {
-    lines.push('Review status not loaded yet');
+    lines.push(
+      input.unreadComments > 0
+        ? 'Review status not loaded yet (if you approved, the dot turns green once it loads)'
+        : 'Review status not loaded yet',
+    );
   }
   if ([first, ...rest].some((r) => r?.status === 'green' && input.role === 'author')) {
     lines.push('Based on approvals and conflicts only');

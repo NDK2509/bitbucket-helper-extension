@@ -67,6 +67,52 @@ describe('prStatus: PRs I authored', () => {
   });
 });
 
+describe('prStatus: PRs I review and approved (always green)', () => {
+  const approved: PrStatusInput = { ...base, role: 'reviewer', review: 'approved' };
+
+  it('is green whatever is unread, and says how many unread comments were not counted', () => {
+    const input = { ...approved, unreadComments: 2 };
+    expect(prStatus(input)).toBe('green');
+    expect(prStatusLines(input)).toEqual([
+      'Green dot - you approved; 2 unread comments not counted',
+    ]);
+    expect(prStatusReasons(input)).toEqual(['you approved; 2 unread comments not counted']);
+    expect(prStatusLines({ ...approved, unreadComments: 1 })[0]).toBe(
+      'Green dot - you approved; 1 unread comment not counted',
+    );
+  });
+
+  it('is green for an unseen PR too', () => {
+    expect(prStatus({ ...approved, unseen: true, unreadComments: 1 })).toBe('green');
+    expect(prStatusLines({ ...approved, unseen: true })).toEqual([
+      'Green dot - you approved this PR',
+    ]);
+  });
+
+  it('keeps the plain wording when nothing is unread', () => {
+    expect(prStatusLines(approved)).toEqual(['Green dot - you approved this PR']);
+  });
+
+  it('is red with unread comments when I asked for changes, and without a dot when nothing is new', () => {
+    const changes: PrStatusInput = { ...base, role: 'reviewer', review: 'changesRequested' };
+    expect(prStatus({ ...changes, unreadComments: 1 })).toBe('red');
+    expect(prStatus(changes)).toBeUndefined();
+  });
+
+  it('never goes green from an unknown review state, and says what would change it', () => {
+    const input: PrStatusInput = { ...base, role: 'reviewer', unreadComments: 1 };
+    expect(prStatus(input)).toBe('red');
+    expect(prStatusLines(input)).toContain(
+      'Review status not loaded yet (if you approved, the dot turns green once it loads)',
+    );
+    expect(prStatus({ ...base, role: 'reviewer' })).toBeUndefined();
+  });
+
+  it('does not apply to PRs I authored: unread co-worker comments stay red', () => {
+    expect(prStatus({ ...base, review: 'approved', unreadComments: 1 })).toBe('red');
+  });
+});
+
 describe('prStatus: PRs I review', () => {
   const mine: PrStatusInput = { ...base, role: 'reviewer' };
 
@@ -76,11 +122,12 @@ describe('prStatus: PRs I review', () => {
 
   it('is yellow when I have not reviewed yet, or the PR is unseen', () => {
     expect(prStatus({ ...mine, review: 'pending' })).toBe('yellow');
-    expect(prStatus({ ...mine, review: 'approved', unseen: true })).toBe('yellow');
+    expect(prStatus({ ...mine, review: 'pending', unseen: true })).toBe('yellow');
+    expect(prStatus({ ...mine, review: 'approved', unseen: true })).toBe('green'); // approval wins
   });
 
-  it('is red with unread comments, even after approving', () => {
-    expect(prStatus({ ...mine, review: 'approved', unreadComments: 1 })).toBe('red');
+  it('is red with unread comments unless I approved', () => {
+    expect(prStatus({ ...mine, review: 'approved', unreadComments: 1 })).toBe('green');
     expect(prStatus({ ...mine, review: 'pending', unreadComments: 1 })).toBe('red');
   });
 

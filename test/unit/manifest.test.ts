@@ -151,6 +151,19 @@ describe('package.json manifest consistency', () => {
     expect(read('src/config/settings.ts')).toContain("'claude.openIn'");
   });
 
+  it('declares claude.alreadyOpenDelivery as a machine-scoped mention|paste|clipboard setting defaulting to mention', () => {
+    const prop =
+      manifest.contributes.configuration.properties['bitbucketPr.claude.alreadyOpenDelivery'];
+    expect(prop).toMatchObject({
+      type: 'string',
+      enum: ['mention', 'paste', 'clipboard'],
+      default: 'mention',
+      scope: 'machine',
+    });
+    expect(String(prop?.['markdownDescription'])).toContain('never submitted');
+    expect(read('src/config/settings.ts')).toContain("'claude.alreadyOpenDelivery'");
+  });
+
   it('declares the status dot and merge-ready settings with their defaults and reads them', () => {
     const props = manifest.contributes.configuration.properties;
     expect(props['bitbucketPr.statusDots.enabled']).toMatchObject({
@@ -268,6 +281,12 @@ describe('package.json manifest consistency', () => {
     expect(readme).toContain('mergeability/checks');
   });
 
+  it('documents that an approval always turns the dot green in the README', () => {
+    const readme = read('README.md').replace(/\s+/g, ' ');
+    expect(readme).toContain('Green dot - you approved; 2 unread comments not counted');
+    expect(readme).toContain('the dot is always green');
+  });
+
   it('offers the merge-rule editor from the palette and the view title menu', () => {
     const command = manifest.contributes.commands.find(
       (c) => c.command === 'bitbucket-pr.configureMergeRules',
@@ -289,6 +308,77 @@ describe('package.json manifest consistency', () => {
   it('lets only the tooltip command and the rule-warning row open the rule editor', () => {
     expect(read('src/views/prTreeProvider.ts')).toContain('enabledCommands: [command.commandId]');
     expect(read('src/views/treeModel.ts')).toContain("'bitbucket-pr.configureMergeRules'");
+  });
+
+  it('offers the attach-to-Claude commands in the palette (except the node-only detach), inline and in menus', () => {
+    const menus = manifest.contributes.menus;
+    const commands = [
+      'bitbucket-pr.attachComment',
+      'bitbucket-pr.detachComment',
+      'bitbucket-pr.attachAllUnresolved',
+      'bitbucket-pr.clearAttachments',
+      'bitbucket-pr.sendAttachedToClaude',
+      'bitbucket-pr.copyAttachedPrompt',
+    ];
+    for (const id of commands) {
+      expect(declared).toContain(id);
+      expect(manifest.contributes.commands.find((c) => c.command === id)).toMatchObject({
+        category: 'Bitbucket PR',
+      });
+    }
+    const palette = (id: string) => menus['commandPalette']?.find((e) => e.command === id);
+    expect(palette('bitbucket-pr.detachComment')?.when).toBe('false');
+    for (const id of commands.filter((c) => c !== 'bitbucket-pr.detachComment')) {
+      expect(palette(id)?.when).not.toBe('false');
+    }
+    const inline = (id: string) =>
+      menus['view/item/context']?.filter((e) => e.command === id && e.group?.startsWith('inline'));
+    expect(inline('bitbucket-pr.attachComment')?.map((e) => e.when)).toEqual([
+      'view == bitbucketPr.pullRequests && viewItem == thread',
+    ]);
+    expect(inline('bitbucket-pr.detachComment')?.map((e) => e.when)).toEqual([
+      'view == bitbucketPr.pullRequests && viewItem == threadAttached',
+    ]);
+    expect(inline('bitbucket-pr.sendAttachedToClaude')).toHaveLength(1);
+    expect(
+      menus['view/item/context']?.filter((e) => e.command === 'bitbucket-pr.copyAttachedPrompt'),
+    ).toEqual([
+      {
+        command: 'bitbucket-pr.copyAttachedPrompt',
+        when: 'view == bitbucketPr.pullRequests && viewItem =~ /^pr/',
+        group: 'attachments@4',
+      },
+    ]);
+    const attachmentSlots = (menus['view/item/context'] ?? [])
+      .filter((e) => e.group?.startsWith('attachments@') && e.when?.includes('viewItem =~ /^pr'))
+      .map((e) => e.group);
+    expect(new Set(attachmentSlots).size).toBe(attachmentSlots.length);
+    // inline buttons of one node type must not share a slot
+    const slots = (menus['view/item/context'] ?? [])
+      .filter((e) => e.group?.startsWith('inline@'))
+      .map((e) => `${e.group}`);
+    expect(slots.filter((g) => g === 'inline@2')).toHaveLength(1);
+    expect(slots.filter((g) => g === 'inline@3')).toHaveLength(1);
+  });
+
+  it('declares clearAttachmentsAfterSend (default true), reads it, and documents attachments in the README', () => {
+    expect(
+      manifest.contributes.configuration.properties['bitbucketPr.claude.clearAttachmentsAfterSend'],
+    ).toMatchObject({ type: 'boolean', default: true });
+    expect(read('src/config/settings.ts')).toContain("'claude.clearAttachmentsAfterSend'");
+    const readme = read('README.md');
+    for (const text of [
+      'Attach Comment to Claude',
+      'Send Attached Comments to Claude',
+      'Attach All Unresolved Comments to Claude',
+      'Clear Attached Comments',
+      'Copy Attached Comments Prompt',
+      'bitbucketPr.claude.clearAttachmentsAfterSend',
+      'bitbucketPr.claude.alreadyOpenDelivery',
+      'already open',
+    ]) {
+      expect(readme).toContain(text);
+    }
   });
 
   it('points main at the bundled output', () => {

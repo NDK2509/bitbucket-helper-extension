@@ -17,21 +17,55 @@ const READY: ExtensionAvailability = {
   installed: true,
   active: true,
   commandRegistered: true,
+  mentionCommandRegistered: true,
   usesTerminal: false,
 };
 const TEXT = 'Fix it\n$(whoami) `id` ; rm -rf /';
+const TITLE = 'Fix the login bug';
+const FILE =
+  '/home/me/.config/Code/User/globalStorage/x.local-dev.bb/attached-comments/ws-repo-pr7-20261201T101500Z.md';
 
 interface Calls {
   opened: { sessionId: string; prompt: string | undefined }[];
   copied: string[];
   probes: number;
+  files: { stem: string; text: string }[];
+  mentions: string[];
+  pastes: number;
+  waits: { newTab: number[]; active: (string | undefined)[] };
+}
+
+interface Behaviour {
+  /** Labels of the Claude Code tabs open before the call. */
+  tabs?: string[];
+  /** Whether a new tab appears after open (a session that was not open yet). */
+  newTab?: boolean;
+  /** Whether a Claude Code tab becomes the active editor. */
+  tabActive?: boolean;
+  failures?: {
+    open?: Error;
+    copy?: Error;
+    write?: Error;
+    mention?: Error;
+    paste?: Error;
+  };
+  filePath?: string;
 }
 
 function fakePort(
   availability: ExtensionAvailability,
-  failures: { open?: Error; copy?: Error } = {},
+  behaviour: Behaviour = {},
 ): { port: ClaudeExtensionPort; calls: Calls } {
-  const calls: Calls = { opened: [], copied: [], probes: 0 };
+  const failures = behaviour.failures ?? {};
+  const calls: Calls = {
+    opened: [],
+    copied: [],
+    probes: 0,
+    files: [],
+    mentions: [],
+    pastes: 0,
+    waits: { newTab: [], active: [] },
+  };
   const port: ClaudeExtensionPort = {
     probe: () => {
       calls.probes += 1;
@@ -51,6 +85,36 @@ function fakePort(
       calls.copied.push(text);
       return Promise.resolve();
     },
+    claudeTabLabels: () => behaviour.tabs ?? [],
+    waitForNewClaudeTab: (previousCount) => {
+      calls.waits.newTab.push(previousCount);
+      return Promise.resolve(behaviour.newTab ?? false);
+    },
+    waitForActiveClaudeTab: (title) => {
+      calls.waits.active.push(title);
+      return Promise.resolve(behaviour.tabActive ?? true);
+    },
+    writePromptFile: (stem, text) => {
+      if (failures.write) {
+        return Promise.reject(failures.write);
+      }
+      calls.files.push({ stem, text });
+      return Promise.resolve(behaviour.filePath ?? FILE);
+    },
+    mentionFile: (filePath) => {
+      if (failures.mention) {
+        return Promise.reject(failures.mention);
+      }
+      calls.mentions.push(filePath);
+      return Promise.resolve();
+    },
+    pasteIntoActiveChat: () => {
+      if (failures.paste) {
+        return Promise.reject(failures.paste);
+      }
+      calls.pastes += 1;
+      return Promise.resolve();
+    },
   };
   return { port, calls };
 }
@@ -62,13 +126,16 @@ const request = (over: Partial<OpenRequest> = {}): OpenRequest => ({
   workspaceFolders: ['/work/app'],
   seedMode: 'terminalText',
   promptText: TEXT,
+  sessionTitle: TITLE,
+  existingTabDelivery: 'mention',
+  promptFileStem: 'ws-repo-pr7',
   ...over,
 });
 
 describe('openInClaudeExtension', () => {
   it('opens a tab with the normalized session id and the prompt, in auto and extension mode', async () => {
     for (const mode of ['auto', 'extension'] as const) {
-      const { port, calls } = fakePort(READY);
+      const { port, calls } = fakePort(READY, { newTab: true });
       const result = await openInClaudeExtension(request({ mode }), port);
       expect(result).toEqual({
         via: 'extension',
@@ -77,6 +144,11 @@ describe('openInClaudeExtension', () => {
         cwdOutsideWorkspace: false,
       });
       expect(calls.opened).toEqual([{ sessionId: ID.toLowerCase(), prompt: TEXT }]);
+      // Nothing beyond the open call when Claude Code applied the prompt itself.
+      expect(calls.copied).toEqual([]);
+      expect(calls.files).toEqual([]);
+      expect(calls.mentions).toEqual([]);
+      expect(calls.pastes).toBe(0);
     }
   });
 
@@ -113,7 +185,7 @@ describe('openInClaudeExtension', () => {
   );
 
   it('falls back to the terminal when the command rejects, keeping the error for the log', async () => {
-    const { port, calls } = fakePort(READY, { open: new Error('boom') });
+    const { port, calls } = fakePort(READY, { failures: { open: new Error('boom') } });
     expect(await openInClaudeExtension(request(), port)).toEqual({
       via: 'terminal',
       reason: 'open-failed',
@@ -143,7 +215,7 @@ describe('openInClaudeExtension', () => {
       via: 'terminal',
       reason: 'extension-uses-terminal',
     });
-    const forced = fakePort(terminalMode);
+    const forced = fakePort(terminalMode, { newTab: true });
     expect((await openInClaudeExtension(request({ mode: 'extension' }), forced.port)).via).toBe(
       'extension',
     );
@@ -158,20 +230,23 @@ describe('openInClaudeExtension', () => {
     });
     expect(auto.calls.opened).toEqual([]);
 
-    const forced = fakePort(READY);
+    const forced = fakePort(READY, { newTab: true });
     expect(
       await openInClaudeExtension(request({ ...outside, mode: 'extension' }), forced.port),
     ).toMatchObject({ via: 'extension', cwdOutsideWorkspace: true });
     expect(forced.calls.opened).toHaveLength(1);
   });
 
-  it('opens without a prompt when there is nothing to seed or seedMode is none', async () => {
+  it('opens without a prompt when there is nothing to seed or seedMode is none, without any delivery attempt', async () => {
     for (const over of [{ promptText: undefined }, { seedMode: 'none' as const }]) {
-      const { port, calls } = fakePort(READY);
+      const { port, calls } = fakePort(READY, { tabs: [TITLE] });
       const result = await openInClaudeExtension(request(over), port);
       expect(result).toMatchObject({ via: 'extension', promptSeeded: false, promptCopied: false });
+      expect(result).not.toHaveProperty('existingTab');
       expect(calls.opened[0]?.prompt).toBeUndefined();
       expect(calls.copied).toEqual([]);
+      expect(calls.files).toEqual([]);
+      expect(calls.mentions).toEqual([]);
     }
   });
 
@@ -179,16 +254,201 @@ describe('openInClaudeExtension', () => {
     const { port, calls } = fakePort(READY);
     const result = await openInClaudeExtension(request({ seedMode: 'clipboard' }), port);
     expect(result).toMatchObject({ via: 'extension', promptSeeded: false, promptCopied: true });
+    expect(result).not.toHaveProperty('existingTab');
     expect(calls.opened[0]?.prompt).toBeUndefined();
     expect(calls.copied).toEqual([TEXT]);
   });
 
   it('keeps the open result when the clipboard copy fails', async () => {
-    const { port } = fakePort(READY, { copy: new Error('no clipboard') });
+    const { port } = fakePort(READY, { failures: { copy: new Error('no clipboard') } });
     expect(await openInClaudeExtension(request({ seedMode: 'clipboard' }), port)).toMatchObject({
       via: 'extension',
       promptCopied: false,
     });
+  });
+});
+
+describe('openInClaudeExtension with a session that is already open', () => {
+  it('a matching tab label: focuses without offering the prompt, then mentions a file and copies', async () => {
+    const { port, calls } = fakePort(READY, { tabs: ['Other', TITLE] });
+    const result = await openInClaudeExtension(request(), port);
+
+    expect(calls.opened).toEqual([{ sessionId: ID.toLowerCase(), prompt: undefined }]);
+    expect(calls.waits.newTab).toEqual([]);
+    expect(calls.copied).toEqual([TEXT]);
+    expect(calls.files).toEqual([{ stem: 'ws-repo-pr7', text: TEXT }]);
+    expect(calls.mentions).toEqual([FILE]);
+    expect(calls.pastes).toBe(0);
+    expect(result).toEqual({
+      via: 'extension',
+      promptSeeded: false,
+      promptCopied: true,
+      cwdOutsideWorkspace: false,
+      existingTab: {
+        how: 'likely-open',
+        tabFocused: true,
+        clipboardCopied: true,
+        mention: 'requested',
+        filePath: FILE,
+        paste: 'not-attempted',
+      },
+    });
+  });
+
+  it('a truncated tab label (24 characters and an ellipsis) still matches a long title', async () => {
+    const title = 'Fix the flaky login test on slow CI runners';
+    const { port, calls } = fakePort(READY, { tabs: ['Fix the flaky login tes\u2026'] });
+    await openInClaudeExtension(request({ sessionTitle: title }), port);
+    expect(calls.opened[0]?.prompt).toBeUndefined();
+    expect(calls.mentions).toHaveLength(1);
+  });
+
+  it('no matching label but other Claude tabs: offers the prompt, sees no new tab, then falls back', async () => {
+    const { port, calls } = fakePort(READY, { tabs: ['Unrelated'], newTab: false });
+    const result = await openInClaudeExtension(request(), port);
+
+    expect(calls.opened).toEqual([{ sessionId: ID.toLowerCase(), prompt: TEXT }]);
+    expect(calls.waits.newTab).toEqual([1]);
+    expect(calls.mentions).toEqual([FILE]);
+    expect(result).toMatchObject({
+      promptSeeded: false,
+      promptCopied: true,
+      existingTab: { how: 'prompt-not-applied', mention: 'requested' },
+    });
+  });
+
+  it('no tab at all and no new tab (session shown in the side bar): same fallback', async () => {
+    const { port, calls } = fakePort(READY, { tabs: [], newTab: false });
+    const result = await openInClaudeExtension(request(), port);
+    expect(calls.opened[0]?.prompt).toBe(TEXT);
+    expect(calls.waits.newTab).toEqual([0]);
+    expect(result).toMatchObject({ existingTab: { how: 'prompt-not-applied' } });
+  });
+
+  it('an unknown session title (description marker link) is treated as possibly open and verified by tab count', async () => {
+    const { port, calls } = fakePort(READY, { tabs: [TITLE], newTab: true });
+    const result = await openInClaudeExtension(request({ sessionTitle: undefined }), port);
+    expect(calls.opened[0]?.prompt).toBe(TEXT);
+    expect(result).toMatchObject({ promptSeeded: true });
+    expect(result).not.toHaveProperty('existingTab');
+    expect(calls.mentions).toEqual([]);
+  });
+
+  it('paste delivery copies, waits for the tab, pastes once, and writes no file', async () => {
+    const { port, calls } = fakePort(READY, { tabs: [TITLE] });
+    const result = await openInClaudeExtension(request({ existingTabDelivery: 'paste' }), port);
+    expect(calls.copied).toEqual([TEXT]);
+    expect(calls.waits.active).toEqual([TITLE]);
+    expect(calls.pastes).toBe(1);
+    expect(calls.files).toEqual([]);
+    expect(calls.mentions).toEqual([]);
+    expect(result).toMatchObject({
+      existingTab: { paste: 'requested', mention: 'not-attempted', clipboardCopied: true },
+    });
+  });
+
+  it('clipboard delivery only copies: no tab wait, no file, no mention, no paste', async () => {
+    const { port, calls } = fakePort(READY, { tabs: [TITLE] });
+    const result = await openInClaudeExtension(request({ existingTabDelivery: 'clipboard' }), port);
+    expect(calls.copied).toEqual([TEXT]);
+    expect(calls.waits.active).toEqual([]);
+    expect(calls.files).toEqual([]);
+    expect(calls.mentions).toEqual([]);
+    expect(calls.pastes).toBe(0);
+    expect(result).toMatchObject({
+      existingTab: { tabFocused: false, mention: 'not-attempted', paste: 'not-attempted' },
+    });
+  });
+
+  it('does not mention or paste into a tab that was not confirmed in front, but still copies', async () => {
+    for (const existingTabDelivery of ['mention', 'paste'] as const) {
+      const { port, calls } = fakePort(READY, { tabs: [TITLE], tabActive: false });
+      const result = await openInClaudeExtension(request({ existingTabDelivery }), port);
+      expect(calls.mentions).toEqual([]);
+      expect(calls.pastes).toBe(0);
+      expect(calls.copied).toEqual([TEXT]);
+      expect(result).toMatchObject({
+        promptCopied: true,
+        existingTab: {
+          tabFocused: false,
+          mention: existingTabDelivery === 'mention' ? 'tab-not-confirmed' : 'not-attempted',
+          paste: existingTabDelivery === 'paste' ? 'tab-not-confirmed' : 'not-attempted',
+        },
+      });
+    }
+  });
+
+  it.each([
+    [
+      'the mention command is missing',
+      { ...READY, mentionCommandRegistered: false },
+      {},
+      'unavailable',
+    ],
+    [
+      'writing the file fails',
+      READY,
+      { failures: { write: new Error('disk full') } },
+      'file-failed',
+    ],
+    ['the mention command rejects', READY, { failures: { mention: new Error('x') } }, 'failed'],
+    [
+      'the path has a character Claude Code rejects',
+      READY,
+      { filePath: '/home/me/dir #1/x.md' },
+      'unmentionable-path',
+    ],
+  ] as const)(
+    'keeps the clipboard copy when %s',
+    async (_name, availability, behaviour, mention) => {
+      const { port, calls } = fakePort(availability, { tabs: [TITLE], ...behaviour });
+      const result = await openInClaudeExtension(request(), port);
+      expect(calls.copied).toEqual([TEXT]);
+      expect(result).toMatchObject({
+        via: 'extension',
+        promptCopied: true,
+        existingTab: { mention, clipboardCopied: true },
+      });
+      expect(calls.mentions).toEqual([]);
+    },
+  );
+
+  it('a failing paste or clipboard is reported, never thrown', async () => {
+    const pasteFails = fakePort(READY, { tabs: [TITLE], failures: { paste: new Error('x') } });
+    expect(
+      await openInClaudeExtension(request({ existingTabDelivery: 'paste' }), pasteFails.port),
+    ).toMatchObject({ existingTab: { paste: 'failed', clipboardCopied: true } });
+
+    const noClipboard = fakePort(READY, { tabs: [TITLE], failures: { copy: new Error('x') } });
+    const clipboardResult = await openInClaudeExtension(
+      request({ existingTabDelivery: 'paste' }),
+      noClipboard.port,
+    );
+    expect(clipboardResult).toMatchObject({
+      promptCopied: false,
+      existingTab: { paste: 'no-clipboard', clipboardCopied: false },
+    });
+    expect(noClipboard.calls.pastes).toBe(0);
+
+    // The mention path does not depend on the clipboard.
+    const mentionOnly = fakePort(READY, { tabs: [TITLE], failures: { copy: new Error('x') } });
+    expect(await openInClaudeExtension(request(), mentionOnly.port)).toMatchObject({
+      promptCopied: false,
+      existingTab: { mention: 'requested', clipboardCopied: false },
+    });
+  });
+
+  it('never submits anything: the port has no submit operation and the prompt only goes to open when the session is not open', async () => {
+    const { port, calls } = fakePort(READY, { tabs: [TITLE] });
+    await openInClaudeExtension(request(), port);
+    expect(Object.keys(port).filter((name) => /send|submit|enter/i.test(name))).toEqual([]);
+    expect(calls.opened.every((call) => call.prompt === undefined)).toBe(true);
+  });
+
+  it('keeps the same behaviour in extension mode', async () => {
+    const { port, calls } = fakePort(READY, { tabs: [TITLE] });
+    await openInClaudeExtension(request({ mode: 'extension' }), port);
+    expect(calls.mentions).toEqual([FILE]);
   });
 });
 

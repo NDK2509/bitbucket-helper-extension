@@ -121,6 +121,7 @@ Mapping: thread root = comment with no `parent`; resolved = `resolution` present
 | `--from-pr [value]` resume a session linked to a PR by number/URL (GitHub-oriented? Bitbucket support UNVERIFIED) | help |
 | Sessions stored at `~/.claude/projects/<cwd with / replaced by ->/<session-id>.jsonl` | observed on disk; NOT a documented contract |
 | `CLAUDE_CODE_SESSION_ID` env var present in the Claude Code tool shell | observed; NOT a documented contract |
+| VS Code extension URI handler `vscode://anthropic.claude-code/open` with optional `prompt` (URL-encoded; "pre-filled but not submitted automatically") and `session` (resume a session "from the folder open in VS Code"; unknown session starts a fresh conversation; an already open session tab is focused; resume across worktrees needs Claude Code v2.1.300+). Command `claude-vscode.sidebar.open` accepts `prompt` (v2.1.330+) but targets the sidebar, not a tab. Length limit, multi-line handling and combined parameters UNVERIFIED (spike S16) | official docs `https://code.claude.com/docs/en/vs-code`, read 2026-12-01 (page read in part) |
 
 Implication: resume is effectively per working directory, so the link must store `cwd` (or resolve it), and launching must use that directory as the terminal `cwd`.
 

@@ -40,6 +40,21 @@ describe('myReviewState', () => {
   });
 });
 
+describe('myReviewState: who counts as approved', () => {
+  it('counts an approver who was never added as a reviewer (role PARTICIPANT, approved=true)', () => {
+    const asParticipant = part(ME, true, false, false);
+    expect(myReviewState({ participants: [asParticipant, part(ALICE, false)] }, ME)).toBe(
+      'approved',
+    );
+  });
+
+  it('counts state "approved" the mapper turned into approved=true, matched by account id alone', () => {
+    const sameAccount = { uuid: '{other-form}', displayName: 'Me', accountId: '70:me' };
+    const me = { uuid: '{me}', displayName: 'Me Myself', accountId: '70:me' };
+    expect(myReviewState({ participants: [part(sameAccount, true)] }, me)).toBe('approved');
+  });
+});
+
 describe('matchesIdentifier', () => {
   it('matches nickname, display name, account id and uuid case-insensitively', () => {
     for (const id of ['rikai thoan', 'RIKAI.THOAN', '70:ABC', '{R1}', 'r1']) {

@@ -1,6 +1,14 @@
 import * as vscode from 'vscode';
 import type { Controller } from '../controller';
 import type { OutputChannelLogger } from '../util/outputChannelLogger';
+import {
+  attachAllUnresolved,
+  attachComment,
+  clearAttachments,
+  copyAttachedPrompt,
+  detachComment,
+  sendAttachedToClaude,
+} from './attachments';
 import { signIn, signOut } from './auth';
 import { diagnose } from './diagnose';
 import { markAllRead, markPrSeen, markRead, openInBitbucket } from './prActions';
@@ -38,6 +46,14 @@ export function registerCommands({ controller, launchers, log }: CommandDeps): v
     register('bitbucket-pr.openClaudeSession', (arg) =>
       openClaudeSession(controller, launchers, log, arg),
     ),
+    register('bitbucket-pr.attachComment', (arg) => attachComment(controller, arg)),
+    register('bitbucket-pr.detachComment', (arg) => detachComment(controller, arg)),
+    register('bitbucket-pr.attachAllUnresolved', (arg) => attachAllUnresolved(controller, arg)),
+    register('bitbucket-pr.clearAttachments', (arg) => clearAttachments(controller, arg)),
+    register('bitbucket-pr.sendAttachedToClaude', (arg) =>
+      sendAttachedToClaude(controller, launchers, log, arg),
+    ),
+    register('bitbucket-pr.copyAttachedPrompt', (arg) => copyAttachedPrompt(controller, arg)),
     register('bitbucket-pr.configureMergeRules', () => configureMergeRules(controller)),
     register('bitbucket-pr.diagnose', () => diagnose(controller, log)),
     register('bitbucket-pr.showLog', () => log.show()),

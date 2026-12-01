@@ -1,5 +1,6 @@
 import type { RepoRef } from '../api/types';
 import type { Role } from '../poll/pollEngine';
+import type { ExistingTabDelivery } from '../session/existingTab';
 import type { SeedMode } from '../session/launchPlan';
 import type { OpenInMode } from '../session/openTarget';
 
@@ -96,6 +97,10 @@ export function parseNotificationMode(value: unknown): NotificationMode {
 
 export function parseOpenInMode(value: unknown): OpenInMode {
   return value === 'extension' || value === 'terminal' ? value : 'auto';
+}
+
+export function parseExistingTabDelivery(value: unknown): ExistingTabDelivery {
+  return value === 'paste' || value === 'clipboard' ? value : 'mention';
 }
 
 export function parseSeedMode(value: unknown): SeedMode {

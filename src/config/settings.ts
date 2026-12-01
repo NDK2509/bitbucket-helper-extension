@@ -3,6 +3,7 @@ import type { MergePolicy } from '../api/mergeRule';
 import type { RepoRef } from '../api/types';
 import type { Role } from '../poll/pollEngine';
 import type { SeedMode } from '../session/launchPlan';
+import type { ExistingTabDelivery } from '../session/existingTab';
 import type { OpenInMode } from '../session/openTarget';
 import type { Logger } from '../util/logger';
 import {
@@ -13,6 +14,7 @@ import {
   parseRefreshMinutes,
   parseStatusDotStyle,
   parseNotificationMode,
+  parseExistingTabDelivery,
   parseOpenInMode,
   parseRepositories,
   parseRoles,
@@ -54,11 +56,15 @@ export interface Settings {
     command: string;
     /** Where a linked session opens: the Claude Code extension's tab, or a terminal. */
     openIn: OpenInMode;
+    /** How the text reaches a session that is already open in a Claude Code tab. */
+    alreadyOpenDelivery: ExistingTabDelivery;
     seedMode: SeedMode;
     seedMaxChars: number;
     seedDelayMs: number;
     /** How many of the newest local sessions the link picker reads. */
     sessionListLimit: number;
+    /** Clear the attached comments of a PR once they were handed to Claude. */
+    clearAttachmentsAfterSend: boolean;
   };
 }
 
@@ -130,9 +136,13 @@ export class SettingsReader {
       claude: {
         command: config.get<string>('claude.command', 'claude').trim() || 'claude',
         openIn: parseOpenInMode(config.get<unknown>('claude.openIn')),
+        alreadyOpenDelivery: parseExistingTabDelivery(
+          config.get<unknown>('claude.alreadyOpenDelivery'),
+        ),
         seedMode: parseSeedMode(config.get<unknown>('claude.seedMode')),
         seedMaxChars: numberOr(config.get<unknown>('claude.seedMaxChars'), 20000, 1000),
         seedDelayMs: numberOr(config.get<unknown>('claude.seedDelayMs'), 3000, 0, 30000),
+        clearAttachmentsAfterSend: config.get<boolean>('claude.clearAttachmentsAfterSend', true),
         sessionListLimit: Math.floor(
           numberOr(config.get<unknown>('claude.sessionListLimit'), 200, 10, 2000),
         ),

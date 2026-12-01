@@ -257,3 +257,19 @@ describe('StateStore merge-ready marks', () => {
     expect(store.getMergeReadyMark('ws/repo#1')).toBeUndefined();
   });
 });
+
+describe('StateStore with state written by a build that stored approvedObservedAt', () => {
+  it('loads it, keeps read flags and ignores the leftover field', async () => {
+    store.recordPoll(REPO, [observed('ws/repo#1', [{ id: 10 }])], NOW);
+    await store.flush();
+    const stored = memento.data.get(STATE_KEY) as {
+      prs: Record<string, Record<string, unknown>>;
+    };
+    stored.prs['ws/repo#1']!.approvedObservedAt = NOW.toISOString();
+    const reloaded = new StateStore(memento, testLogger);
+    expect(reloaded.isCommentUnread('ws/repo#1', 10)).toBe(false);
+    expect(reloaded.getPr('ws/repo#1')?.commentCount).toBe(1);
+    reloaded.recordPoll(REPO, [observed('ws/repo#1', [{ id: 10 }, { id: 11 }])], NOW);
+    expect(reloaded.isCommentUnread('ws/repo#1', 11)).toBe(true);
+  });
+});

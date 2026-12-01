@@ -67,8 +67,9 @@ describe('mapComment', () => {
   it('uses inline.to, falling back to inline.from', () => {
     const inline = (extra: object) =>
       mapComment({ id: 1, content: { raw: 'x' }, inline: { path: 'a.ts', ...extra } })?.inline;
-    expect(inline({ to: 5, from: 3 })).toEqual({ path: 'a.ts', line: 5 });
-    expect(inline({ from: 3, to: null })).toEqual({ path: 'a.ts', line: 3 });
+    expect(inline({ to: 5, from: 3 })).toEqual({ path: 'a.ts', line: 5, to: 5, from: 3 });
+    expect(inline({ from: 3, to: null })).toEqual({ path: 'a.ts', line: 3, from: 3 });
+    expect(inline({ to: 8 })).toEqual({ path: 'a.ts', line: 8, to: 8 });
     expect(inline({})).toEqual({ path: 'a.ts' });
   });
 });

@@ -12,6 +12,7 @@ Status: draft v1 (BA) - 2026-11-30. Stories are in [02-user-stories](02-user-sto
 | **P1.2** | Auto-discovery of all relevant PRs (epic E7, added 2026-11-30) | US-047..055 (Must), 056/057/062/063 (Should), 058..061 (Could) | PRs I authored/review found across all my workspaces without listing repos; see sections 3 (spikes S7-S12) and 3a (build order) |
 | **P1.3** | Claude session picker (added 2026-11-30): "Link to Claude session" button + QuickPick of all local sessions | US-064..070 (Must; "Link and open" Should); supersedes US-025 | Link a PR to its session in two clicks; see section 3b |
 | **P1.4** | PR status dots (added 2026-12-01): green / red / yellow on PR nodes, incl. authored-PR rules (co-worker comments, conflicts, merge-ready) | US-071..076, 080..084, 088, 091, 092 (Must); 077, 078, 085, 089, 090 (Should); 079, 086 (Could); 087 reduced to "Won't: Merge button" | At-a-glance "where am I needed / what can I merge"; configurable merge-ready rule + toast (clarification 2026-12-01); see sections 3c (spikes S13-S15), 3d (build order) and 3e (configurable rule) |
+| **P1.5** | Attach comments to Claude and fix them all at once (added 2026-12-01) | US-093..097, 098, 099 (clear), 101 (Must); 095 attach-all, 099 undo, 100 (Should); 102 and parts of 101 (Could); 103, 104 (Won't now) | Mark many threads on a PR, one click opens the linked session with only those comments in one safe prompt; see sections 3f (spike S16) and 3g (build order) |
 | P2 | Act on comments | US-040..042 (reply, resolve, inline Comments API) | Close the loop in the editor, with confirmation |
 | P3 | Auto-fix | US-043 | Diff preview + apply on approval |
 | P4 | AI review of others' PRs | US-044 | Optional, user-triggered |
@@ -153,6 +154,34 @@ Read first: 02 section "Configurable merge-ready rule" (US-088..US-092), 03 bloc
 
 MVP slice of this addendum = steps 1-3 (rule, deprecation, toast). Steps 4-5 are Should and can ship one iteration later. Open questions that may still change behavior: Q-76 (any-of), Q-78 (re-arm after reset), Q-80 (precedence), Q-85 (reviewer-side notification).
 
+## 3f. P1.5 spike (attach comments to Claude; record in `docs/design/spikes.md`)
+
+| ID | Question | Resolves | Gate |
+|----|----------|----------|------|
+| S16 | Claude Code editor-tab seeding: with the installed Claude Code VS Code extension, does `vscode://anthropic.claude-code/open?session=<id>&prompt=<url-encoded>` open the tab, resume the session AND prefill the multi-line prompt without submitting? What is the longest encoded URL that works on Linux/macOS/Windows (try 2k, 8k, 20k chars)? What happens when the session id belongs to a folder that is not open (documented: a fresh conversation starts)? Does it work in a Remote/WSL window? How can the extension tell that the extension is not installed? Also re-run S4 for a multi-line, 10 KB prompt in terminal `terminalText` mode (bracketed paste, lost characters). | Q-96, US-096, US-098; refines Q-08 | Blocks only the `extensionTab` target; `terminal` + clipboard do not wait |
+
+If S16 contradicts a story (for example the URI cannot carry a long prompt), the safe default is the clipboard fallback of US-098; route the gap back to `ba`.
+
+## 3g. P1.5 build order for `senior-dev` (attach comments to Claude)
+
+Same working rules as section 4 (one story at a time; lint + build + tests green; one report per task in `docs/dev-reports/`; read-only toward Bitbucket; no commit/push unless asked). Independent of E7 and of the dots. The developer is already building with the defaults of 02 (section "Attach comments to Claude") and 03 (Q-87..Q-100); the table is the expected order and a review checklist.
+
+| # | Story | Depends on | Done when (headline) |
+|---|-------|-----------|----------------------|
+| 1 | US-094 pure `attachmentStore` (ids only, cap, prune on COMPLETE fetch only, versioned `globalState`, no empty keys) | US-030 | Table tests incl. partial fetch never prunes |
+| 2 | US-097 pure `buildAttachedPrompt` (grouping, numbering, preamble, hostile text, cap, truncation note) | US-023 prompt builder | Golden tests; preamble contains not-push / not-resolve |
+| 3 | US-093 attach/detach commands, thread node state (text + icon + accessibility), manifest menus for thread nodes only | 1 | Toggle works; reply node attaches parent thread |
+| 4 | US-095 PR node count, "Clear", "Attach all unresolved" (Should), hide-resolved never hides attached | 3 | Counts persist across restart |
+| 5 | US-096 + US-098 send action on the `terminal` target: seeding without Enter, no-link QuickPick, nothing-attached confirmation, clipboard fallback | 2, 4, US-022 | Never submits, no bypass flags; cwd/binary errors keep attachments |
+| 6 | US-099 clear after hand-over (only included threads, omitted stay, setting, Undo) | 5 | Failure paths clear nothing |
+| 7 | US-100 changed-after-attach behavior (resolved marker, deleted skipped, replies included) | 5 | Fixture tests |
+| 8 | `extensionTab` target (needs S16) with cwd warning, length guard and clipboard fallback | 5, S16 | Tab opens with prefilled prompt on a real machine, or documented fallback |
+| 9 | US-101 acceptance pass: privacy review (ids only in state, counts only in logs), README paragraph (what is sent, transcript stored by Claude Code, not auto-submitted, residual injection risk), dev report with evidence | all | Evidence table |
+| later | Could: US-102 attached list node, `attachedPromptPreamble`, `includeAuthorNames`, "edited since attached" hint | 9 | - |
+
+MVP slice of P1.5 = steps 1-7 on the `terminal` target (+ clipboard fallback). Step 8 follows S16. Acceptance (headline): I attach three threads on a PR (two inline in different files, one general), the PR node says "3 attached", I click send, the linked session opens in the terminal with ONE prompt containing exactly those three numbered comments grouped by file with their links, nothing is submitted until I press Enter, the three attachments are then cleared (undo available), and restart/re-poll never resurrects them; deleting one of the comments on Bitbucket before send detaches it at the next complete poll.
+Questions that may still change behavior: Q-87 (multi-PR), Q-88 (resolved), Q-90 (reply/resolve later), Q-92 (plain open), Q-95 (clear timing).
+
 ## 4. Developer brief - what to read and how to report
 
 1. Read in order: `AGENTS.md`, 01-vision, 02-user-stories (MVP Must stories), 05-nfr-and-api-notes, 03-open-questions (use the stated ASSUMPTION defaults unless the user answered otherwise; the top questions are listed at the head of that file).
@@ -186,7 +215,11 @@ MVP slice of this addendum = steps 1-3 (rule, deprecation, toast). Steps 4-5 are
 | Misconfigured rule (min below required count, empty rule, bad glob, name that never matches) | Green never or always shown | Validation with one-time warnings, guided command with warnings, tooltip shows the rule origin and what is missing (US-088..090) |
 | Deprecated `minOtherApprovals` meaning differs from `minApprovals` (others vs total) | Silent change of behavior | Fallback formula value + required count, deprecation message, migration notice (US-092) |
 | Dots rely on color; red/green confusion | Inaccessible | Text in tooltip and screen-reader label (Must), shape style and overridable colors (Should), US-076/077 |
+| Prompt injection through attached comment text (many comments at once raise the exposure) | Claude edits code or acts on hostile instructions | User-triggered send only, never auto-submitted, delimited comment blocks, preamble says ignore conflicting instructions and do not push/resolve without asking, Claude Code's own permission prompts; documented residual risk (US-097/US-101) |
+| Attached text lands in Claude Code's own session transcript on disk | Comment/colleague names persist outside the extension | Document in README and tooltip; ids only in extension state; optional author-name switch (US-101, Q-94) |
+| Editor-tab seeding relies on a URI handler of another extension (length limit, version, Remote, resume only for open folders) | Prompt lost or a fresh conversation instead of resume | Default stays terminal; length guard, cwd check and clipboard fallback; spike S16 (US-096/098) |
+| Stale or incomplete data prunes or sends the wrong attachments | Lost queue or comments of a deleted thread sent | Prune only on a COMPLETE successful fetch; build the prompt from live data at send time; deleted skipped (US-094/100) |
 | Session titles contain sensitive or hostile text | Leak in logs, markdown/command injection in UI | Never logged or persisted; plain-text rendering test (US-070) |
 
 ## 6. Out of scope for the MVP (restated)
-Any write to Bitbucket; auto-fix; AI review; approve/merge/decline; git checkout/worktree management; webhooks; Server/DC; OAuth; PR creation; CI; Jira.
+(Attach-to-Claude, P1.5, is local-only and stays inside this boundary: it never writes to Bitbucket; auto reply/resolve after a fix is US-104, later.) Any write to Bitbucket; auto-fix by the extension itself (Claude does the fixing in the user's session, the extension only hands over the comments); AI review; approve/merge/decline; git checkout/worktree management; webhooks; Server/DC; OAuth; PR creation; CI; Jira.

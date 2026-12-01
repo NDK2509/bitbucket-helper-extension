@@ -68,6 +68,9 @@ See section 8 and [AGENTS.md](../../AGENTS.md) out-of-scope list.
 ### Added 2026-11-30 (phase P1.2): auto-discovery
 User request: "I need to query all of the PR relevant to me". The extension finds PRs I authored or review across all workspaces/repos my account can access, without a hand-written repo list (mode `explicit` | `auto` | `both`). See [02 epic E7](02-user-stories.md), [05 section 7](05-nfr-and-api-notes.md), [04 section 3a](04-roadmap.md).
 
+### Added 2026-12-01 (phase P1.5): attach comments to Claude
+User request (verbatim): "Add Attach comment button into the claude session (allow multiple attachments to fix all at 1 time)". On a PR the user marks any number of comment threads ("Attach to Claude"); one PR-level action opens the linked Claude Code session (terminal or editor tab) with only those comments in a single prompt so Claude fixes them all at once. Local-only, ids persisted, never auto-submitted, nothing pushed/resolved/posted by the extension. See [02 stories US-093..US-104](02-user-stories.md), [03 Q-87..Q-100](03-open-questions.md), [04 sections 3f-3g](04-roadmap.md).
+
 ### Later phases (documented, not built in MVP)
 - Reply/resolve from the editor; Comments API inline threads; approve/request changes/merge/decline.
 - Auto-fix comments with diff preview (AGENTS.md goal 3).

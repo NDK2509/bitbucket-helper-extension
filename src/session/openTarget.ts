@@ -1,4 +1,6 @@
 import { isInside } from './cwd';
+import { classifyOpenState, deliverToExistingTab, NEW_TAB_TIMEOUT_MS } from './existingTab';
+import type { ExistingTabDelivery, ExistingTabOutcome } from './existingTab';
 import type { SeedMode } from './launchPlan';
 import { isSessionId, normalizeSessionId } from './marker';
 
@@ -14,12 +16,20 @@ export const CLAUDE_EXTENSION_ID = 'anthropic.claude-code';
  */
 export const CLAUDE_OPEN_COMMAND = 'claude-vscode.primaryEditor.open';
 
+/**
+ * `(...uris)`: @-mentions the given file URIs in the visible Claude Code chat(s) and focuses
+ * the input (checked in 2.1.333). It cannot target a session and cannot insert free text.
+ */
+export const CLAUDE_MENTION_COMMAND = 'claude-vscode.addToChat';
+
 export interface ExtensionAvailability {
   installed: boolean;
   /** Active, or activated successfully by the probe. */
   active: boolean;
   /** The open command is registered. */
   commandRegistered: boolean;
+  /** The @-mention command is registered. */
+  mentionCommandRegistered: boolean;
   /** The user switched the Claude Code extension to terminal mode (`claudeCode.useTerminal`). */
   usesTerminal: boolean;
 }
@@ -27,9 +37,27 @@ export interface ExtensionAvailability {
 export interface ClaudeExtensionPort {
   /** Looks the extension up (activating it when needed); must not throw. */
   probe(): Promise<ExtensionAvailability>;
-  /** Opens a session tab; rejects when the command fails. */
+  /**
+   * Opens a session tab, or focuses it when the session is already open (the prompt is then
+   * dropped by Claude Code). Rejects when the command fails.
+   */
   open(sessionId: string, prompt: string | undefined): Promise<void>;
   copyToClipboard(text: string): Promise<void>;
+  /** Labels of the open Claude Code editor tabs. */
+  claudeTabLabels(): string[];
+  /** True once more than `previousCount` Claude Code tabs exist; false after the timeout. */
+  waitForNewClaudeTab(previousCount: number, timeoutMs: number): Promise<boolean>;
+  /**
+   * True once a Claude Code tab is the active editor (preferably the one labelled after
+   * `title`) and has settled; false after the timeout.
+   */
+  waitForActiveClaudeTab(title: string | undefined, timeoutMs: number): Promise<boolean>;
+  /** Writes the prompt to a private file outside the workspace and returns its path. */
+  writePromptFile(stem: string, text: string): Promise<string>;
+  /** Asks Claude Code to @-mention a file in the focused chat. */
+  mentionFile(filePath: string): Promise<void>;
+  /** Pastes the clipboard into the focused Claude Code input; rejects when no Claude tab is active. */
+  pasteIntoActiveChat(): Promise<void>;
 }
 
 export type TerminalReason =
@@ -53,15 +81,24 @@ export interface OpenRequest {
   seedMode: SeedMode;
   /** Already sanitized prompt text, or undefined when there is nothing to seed. */
   promptText: string | undefined;
+  /** Title of the linked session, used to recognise its tab. */
+  sessionTitle: string | undefined;
+  /** How the text is handed over when the session turns out to be open already. */
+  existingTabDelivery: ExistingTabDelivery;
+  /** Safe file name stem for the prompt file (see `promptFileStem`). */
+  promptFileStem: string;
 }
 
 export type OpenResult =
   | {
       via: 'extension';
+      /** A new tab was confirmed and Claude Code applied the prompt to its input. */
       promptSeeded: boolean;
       promptCopied: boolean;
       /** The extension resumes from the open folder, so this session may not be found. */
       cwdOutsideWorkspace: boolean;
+      /** Set when the session was already open and the text went through the fallback. */
+      existingTab?: ExistingTabOutcome;
     }
   | { via: 'terminal'; reason: TerminalReason; error?: string };
 
@@ -140,8 +177,15 @@ export async function openInClaudeExtension(
 
   const sessionId = normalizeSessionId(request.sessionId as string);
   const seed = extensionSeed(request.seedMode, request.promptText);
+
+  // The prompt only reaches a session that is not open yet. A tab that matches the session
+  // title is taken as open, so the prompt is not offered and Claude Code does not show its
+  // own "prompt not applied" notice. Otherwise it is offered and the tab count tells.
+  const tabsBefore = seed.prompt === undefined ? [] : port.claudeTabLabels();
+  const likelyOpen = classifyOpenState(request.sessionTitle, tabsBefore) === 'likely-open';
+  const offerPrompt = seed.prompt !== undefined && !likelyOpen;
   try {
-    await port.open(sessionId, seed.prompt);
+    await port.open(sessionId, offerPrompt ? seed.prompt : undefined);
   } catch (error) {
     return {
       via: 'terminal',
@@ -151,7 +195,23 @@ export async function openInClaudeExtension(
   }
 
   let promptCopied = false;
-  if (seed.clipboard) {
+  let promptSeeded = false;
+  let existingTab: ExistingTabOutcome | undefined;
+  if (seed.prompt !== undefined) {
+    promptSeeded =
+      offerPrompt && (await port.waitForNewClaudeTab(tabsBefore.length, NEW_TAB_TIMEOUT_MS));
+    if (!promptSeeded) {
+      existingTab = await deliverToExistingTab(port, {
+        how: likelyOpen ? 'likely-open' : 'prompt-not-applied',
+        delivery: request.existingTabDelivery,
+        promptText: seed.prompt,
+        fileStem: request.promptFileStem,
+        sessionTitle: request.sessionTitle,
+        mentionCommandRegistered: availability.mentionCommandRegistered,
+      });
+      promptCopied = existingTab.clipboardCopied;
+    }
+  } else if (seed.clipboard) {
     try {
       await port.copyToClipboard(seed.clipboard);
       promptCopied = true;
@@ -161,9 +221,10 @@ export async function openInClaudeExtension(
   }
   return {
     via: 'extension',
-    promptSeeded: seed.prompt !== undefined,
+    promptSeeded,
     promptCopied,
     cwdOutsideWorkspace: isOutsideWorkspace(request.linkedCwd, request.workspaceFolders),
+    ...(existingTab ? { existingTab } : {}),
   };
 }
 

@@ -68,7 +68,7 @@ export class ClaudeTerminals implements vscode.Disposable {
     if (plan.clipboardText) {
       await vscode.env.clipboard.writeText(plan.clipboardText);
       void vscode.window.showInformationMessage(
-        'Unresolved comments were copied to the clipboard. Paste them into Claude Code when ready.',
+        'The comments were copied to the clipboard. Paste them into Claude Code when ready.',
       );
     }
     const input = plan.terminalInput;

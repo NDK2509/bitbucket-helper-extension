@@ -2,16 +2,20 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as vscode from 'vscode';
 import type { Controller } from '../controller';
+import type { PrSnapshot } from '../poll/pollEngine';
 import { buildThreads } from '../poll/threads';
 import type { CommentThread } from '../poll/threads';
 import { chooseCwd } from '../session/cwd';
+import { existingTabNotice, promptFileStem } from '../session/existingTab';
 import { buildLaunchPlan } from '../session/launchPlan';
+import type { SeedMode } from '../session/launchPlan';
 import { resolveSessionLink } from '../session/link';
 import type { SessionLink } from '../session/link';
 import { isSessionId, normalizeSessionId } from '../session/marker';
 import { fallbackNotice, openInClaudeExtension } from '../session/openTarget';
 import type { ClaudeExtensionPort, OpenInMode, OpenResult } from '../session/openTarget';
 import { buildPrompt } from '../session/prompt';
+import type { BuiltPrompt, PromptPr } from '../session/prompt';
 import type { SessionSummary } from '../session/sessionIndex';
 import { shortenPath } from '../session/sessionRanking';
 import type { ClaudeTerminals } from '../terminal/claudeTerminals';
@@ -87,21 +91,20 @@ async function chooseSessionById(
   return cwd ? { sessionId, cwd, ...(match ? { title: match.title } : {}) } : undefined;
 }
 
+export type LinkOutcome = 'cancelled' | 'linked' | 'linkedAndOpen';
+
 /**
  * Lists local Claude Code sessions (best matches for this PR first) and stores the picked
- * one as the PR's manual link after an explicit confirmation. "Link and open" resumes it
- * straight away.
+ * one as the PR's manual link after an explicit confirmation. `offerOpen` adds the
+ * "Link and open" choice (it resumes the session straight away, seeded with all unresolved
+ * comments), which callers that open the session themselves leave out.
  */
-export async function linkSession(
+export async function pickAndLinkSession(
   controller: Controller,
-  launchers: SessionLaunchers,
   log: Logger,
-  arg: unknown,
-): Promise<void> {
-  const snapshot = await resolvePr(controller, arg);
-  if (!snapshot) {
-    return;
-  }
+  snapshot: PrSnapshot,
+  offerOpen: boolean,
+): Promise<LinkOutcome> {
   const picked = await pickClaudeSession(
     {
       title: `Link Claude Code session to PR #${snapshot.pr.id}`,
@@ -112,7 +115,7 @@ export async function linkSession(
     log,
   );
   if (!picked) {
-    return;
+    return 'cancelled';
   }
 
   let choice: SessionChoice | undefined;
@@ -123,7 +126,7 @@ export async function linkSession(
     choice = cwd ? { sessionId: picked.session.id, cwd, title: picked.session.title } : undefined;
   }
   if (!choice || !isSessionId(choice.sessionId)) {
-    return;
+    return 'cancelled';
   }
 
   const answer = await vscode.window.showInformationMessage(
@@ -136,10 +139,10 @@ export async function linkSession(
       ].join('\n'),
     },
     'Link',
-    'Link and open',
+    ...(offerOpen ? ['Link and open'] : []),
   );
   if (!answer) {
-    return;
+    return 'cancelled';
   }
 
   await controller.links.set(snapshot.key, {
@@ -149,9 +152,23 @@ export async function linkSession(
     ...(choice.title ? { title: choice.title } : {}),
   });
   await controller.persistAndNotify();
-  if (answer === 'Link and open') {
+  return answer === 'Link and open' ? 'linkedAndOpen' : 'linked';
+}
+
+export async function linkSession(
+  controller: Controller,
+  launchers: SessionLaunchers,
+  log: Logger,
+  arg: unknown,
+): Promise<void> {
+  const snapshot = await resolvePr(controller, arg);
+  if (!snapshot) {
+    return;
+  }
+  const outcome = await pickAndLinkSession(controller, log, snapshot, true);
+  if (outcome === 'linkedAndOpen') {
     await openClaudeSession(controller, launchers, log, { prKey: snapshot.key });
-  } else {
+  } else if (outcome === 'linked') {
     void vscode.window.showInformationMessage(
       `Linked a Claude Code session to PR #${snapshot.pr.id}.`,
     );
@@ -182,9 +199,9 @@ function selectThreads(
   if (!commentIds || commentIds.length === 0) {
     return threads;
   }
-  return threads
-    .filter((t) => commentIds.some((id) => id === t.root.id || t.replies.some((r) => r.id === id)))
-    .map((t) => ({ ...t, resolved: false })); // an explicitly chosen thread is always seeded
+  return threads.filter((t) =>
+    commentIds.some((id) => id === t.root.id || t.replies.some((r) => r.id === id)),
+  );
 }
 
 async function ensureDirectory(cwd: string | undefined): Promise<string | undefined | null> {
@@ -215,10 +232,21 @@ async function ensureDirectory(cwd: string | undefined): Promise<string | undefi
   return null;
 }
 
+/** True when a session may be launched here (Claude Code is never started in an untrusted workspace). */
+export function sessionsAllowed(): boolean {
+  if (vscode.workspace.isTrusted) {
+    return true;
+  }
+  void vscode.window.showWarningMessage(
+    'Claude Code sessions are not launched in an untrusted workspace.',
+  );
+  return false;
+}
+
 /**
  * User-triggered only. Resolves the session (manual link, then description marker, then
- * "continue latest"), builds the prompt from unresolved comments and starts Claude Code
- * in a terminal. Text is placed, never submitted.
+ * "continue latest"), builds the prompt from unresolved comments (or from the thread the
+ * command was invoked on) and opens Claude Code. Text is placed, never submitted.
  */
 export async function openClaudeSession(
   controller: Controller,
@@ -226,20 +254,15 @@ export async function openClaudeSession(
   log: Logger,
   arg: unknown,
 ): Promise<void> {
-  if (!vscode.workspace.isTrusted) {
-    void vscode.window.showWarningMessage(
-      'Claude Code sessions are not launched in an untrusted workspace.',
-    );
+  if (!sessionsAllowed()) {
     return;
   }
   const snapshot = await resolvePr(controller, arg);
   if (!snapshot) {
     return;
   }
-  const settings = controller.currentSettings();
   const link = resolveSessionLink(controller.links.get(snapshot.key), snapshot.pr.description);
 
-  let continueLatest = false;
   if (!link) {
     const choice = await vscode.window.showInformationMessage(
       `No Claude Code session is linked to PR #${snapshot.pr.id}. Continue the most recent session in the workspace folder instead?`,
@@ -253,39 +276,128 @@ export async function openClaudeSession(
     if (choice !== 'Continue latest session') {
       return;
     }
-    continueLatest = true;
   }
 
-  const threads = selectThreads(buildThreads(snapshot.comments), asNodeArg(arg)?.commentIds);
+  const commentIds = asNodeArg(arg)?.commentIds;
+  const selected = commentIds !== undefined && commentIds.length > 0;
   const prompt = buildPrompt(
-    {
-      id: snapshot.pr.id,
-      title: snapshot.pr.title,
-      sourceBranch: snapshot.pr.sourceBranch,
-      destinationBranch: snapshot.pr.destinationBranch,
-      ...(snapshot.pr.htmlUrl ? { url: snapshot.pr.htmlUrl } : {}),
-    },
-    threads,
-    settings.claude.seedMaxChars,
+    promptPr(snapshot),
+    selectThreads(buildThreads(snapshot.comments), commentIds),
+    controller.currentSettings().claude.seedMaxChars,
+    selected ? 'selected' : 'unresolved',
   );
+  await launchClaudeSession(controller, launchers, log, {
+    snapshot,
+    link,
+    prompt,
+    seedMode: controller.currentSettings().claude.seedMode,
+    subject: `${prompt.includedThreads} ${selected ? 'selected' : 'unresolved'} thread(s)`,
+    copyWhenNotTyped: false,
+  });
+}
+
+export function promptPr(snapshot: PrSnapshot): PromptPr {
+  return {
+    id: snapshot.pr.id,
+    title: snapshot.pr.title,
+    sourceBranch: snapshot.pr.sourceBranch,
+    destinationBranch: snapshot.pr.destinationBranch,
+    ...(snapshot.pr.htmlUrl ? { url: snapshot.pr.htmlUrl } : {}),
+  };
+}
+
+export interface LaunchRequest {
+  snapshot: PrSnapshot;
+  /** Undefined means "continue the most recent session in the folder". */
+  link: SessionLink | undefined;
+  prompt: BuiltPrompt;
+  seedMode: SeedMode;
+  /** What the notices call the text, for example "3 attached comment(s)". */
+  subject: string;
+  /** Copy the text to the clipboard when an already-open terminal could not be typed into. */
+  copyWhenNotTyped: boolean;
+  /** Adds a "Clear attached comments now" button to notices about unconfirmed delivery. */
+  onClearRequested?: () => Promise<void>;
+}
+
+/**
+ * `delivered`: the text is in Claude's input (typed, passed as the prompt, or placed in a
+ * new tab) or on the clipboard by the chosen seed mode. `unconfirmed`: the session was
+ * already open, so the text was only copied or requested (@-mention, paste) and may not be in
+ * its input. `failed`: nothing was handed over.
+ */
+export type LaunchOutcome = 'delivered' | 'unconfirmed' | 'failed';
+
+const CLEAR_NOW = 'Clear attached comments now';
+
+function showNotice(
+  text: string,
+  level: 'info' | 'warn',
+  onClearRequested: (() => Promise<void>) | undefined,
+): void {
+  const show =
+    level === 'warn' ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
+  if (!onClearRequested) {
+    void show(text);
+    return;
+  }
+  void show(`${text} The attached comments were kept.`, CLEAR_NOW).then((choice) =>
+    choice === CLEAR_NOW ? onClearRequested() : undefined,
+  );
+}
+
+/**
+ * Opens Claude Code for a PR (extension tab or terminal, per `bitbucketPr.claude.openIn`)
+ * with the prompt placed in its input, never submitted. When the session is already open
+ * the text cannot be placed reliably, so it is copied and handed over by the fallback
+ * chosen in `bitbucketPr.claude.alreadyOpenDelivery`; the outcome says which case applied.
+ */
+export async function launchClaudeSession(
+  controller: Controller,
+  launchers: SessionLaunchers,
+  log: Logger,
+  request: LaunchRequest,
+): Promise<LaunchOutcome> {
+  const { snapshot, link, prompt, seedMode, subject } = request;
+  const settings = controller.currentSettings();
   const promptText = prompt.includedThreads > 0 ? prompt.text : undefined;
   const folders = workspaceFolderPaths();
 
   const opened = await openInClaudeExtension(
     {
       mode: settings.claude.openIn,
-      sessionId: continueLatest ? undefined : link?.sessionId,
+      sessionId: link?.sessionId,
       linkedCwd: link?.cwd,
       workspaceFolders: folders,
-      seedMode: settings.claude.seedMode,
+      seedMode,
       promptText,
+      sessionTitle: link?.title,
+      existingTabDelivery: settings.claude.alreadyOpenDelivery,
+      promptFileStem: promptFileStem(snapshot.key),
     },
     launchers.extension,
   );
   if (opened.via === 'extension') {
-    log.info(`Opened Claude Code session for ${snapshot.key} in the Claude Code extension.`);
-    reportExtensionOpen(opened, prompt.includedThreads, link?.cwd, settings.claude.openIn);
-    return;
+    log.info(
+      `Opened Claude Code session for ${snapshot.key} in the Claude Code extension` +
+        (opened.existingTab
+          ? ` (already open: ${opened.existingTab.how}, mention ${opened.existingTab.mention}, paste ${opened.existingTab.paste}, clipboard ${opened.existingTab.clipboardCopied ? 'copied' : 'failed'}).`
+          : '.'),
+    );
+    reportExtensionOpen(
+      opened,
+      subject,
+      link?.cwd,
+      settings.claude.openIn,
+      request.onClearRequested,
+    );
+    if (opened.existingTab) {
+      const { clipboardCopied, mention, paste } = opened.existingTab;
+      return clipboardCopied || mention === 'requested' || paste === 'requested'
+        ? 'unconfirmed'
+        : 'failed';
+    }
+    return opened.promptSeeded || opened.promptCopied ? 'delivered' : 'failed';
   }
   log.info(
     `Opening Claude Code for ${snapshot.key} in a terminal (${opened.reason}${opened.error ? `: ${opened.error}` : ''}).`,
@@ -299,14 +411,14 @@ export async function openClaudeSession(
 
   const cwd = await ensureDirectory(chooseCwd(link, folders));
   if (cwd === null) {
-    return;
+    return 'failed';
   }
 
   const plan = buildLaunchPlan({
     command: settings.claude.command,
-    link: continueLatest ? undefined : (link as SessionLink),
+    link,
     cwd,
-    seedMode: settings.claude.seedMode,
+    seedMode,
     promptText,
   });
 
@@ -318,29 +430,51 @@ export async function openClaudeSession(
   );
   if (result === 'launched' && plan.terminalInput) {
     void vscode.window.showInformationMessage(
-      `Typed ${prompt.includedThreads} unresolved thread(s) into Claude Code. Review the text and press Enter to send.`,
+      `Typed ${subject} into Claude Code. Review the text and press Enter to send.`,
     );
   } else if (result === 'revealed') {
+    if (request.copyWhenNotTyped && promptText) {
+      await vscode.env.clipboard.writeText(promptText);
+      showNotice(
+        'That Claude Code terminal is already open, so nothing was typed. The text was copied to the clipboard; paste it into Claude Code.',
+        'info',
+        request.onClearRequested,
+      );
+      return 'unconfirmed';
+    }
     void vscode.window.showInformationMessage(
       'That Claude Code terminal is already open; nothing was typed into it.',
     );
+    return 'failed';
   }
+  if (result !== 'launched') {
+    return 'failed';
+  }
+  return plan.terminalInput || plan.clipboardText || (seedMode === 'argument' && promptText)
+    ? 'delivered'
+    : 'failed';
 }
 
 function reportExtensionOpen(
   opened: Extract<OpenResult, { via: 'extension' }>,
-  includedThreads: number,
+  subject: string,
   linkedCwd: string | undefined,
   mode: OpenInMode,
+  onClearRequested: (() => Promise<void>) | undefined,
 ): void {
-  if (opened.promptSeeded) {
+  if (opened.existingTab) {
+    showNotice(
+      existingTabNotice(opened.existingTab),
+      opened.existingTab.clipboardCopied ? 'info' : 'warn',
+      onClearRequested,
+    );
+  } else if (opened.promptSeeded) {
     void vscode.window.showInformationMessage(
-      `Opened the session in a Claude Code tab with ${includedThreads} unresolved thread(s) in its input. Review the text and press Enter to send. ` +
-        '(If that session was already open in a tab, Claude Code does not apply the text.)',
+      `Opened the session in a new Claude Code tab with ${subject} in its input. Review the text and press Enter to send.`,
     );
   } else if (opened.promptCopied) {
     void vscode.window.showInformationMessage(
-      'Unresolved comments were copied to the clipboard. Paste them into the Claude Code tab when ready.',
+      'The comments were copied to the clipboard. Paste them into the Claude Code tab when ready.',
     );
   }
   if (opened.cwdOutsideWorkspace && mode === 'extension') {

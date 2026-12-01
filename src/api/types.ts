@@ -70,6 +70,10 @@ export interface InlineAnchor {
   path: string;
   /** Line in the new file (`to`), falling back to the old file (`from`). */
   line?: number;
+  /** Bitbucket `inline.to`: the line in the new file. */
+  to?: number;
+  /** Bitbucket `inline.from`: the line in the old file. */
+  from?: number;
 }
 
 export interface PullRequestComment {

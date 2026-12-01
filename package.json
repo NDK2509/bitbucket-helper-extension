@@ -2,7 +2,7 @@
   "name": "bitbucket-pr-assistant",
   "displayName": "Bitbucket PR Assistant",
   "description": "Polls Bitbucket Cloud for new pull requests and review comments (in watched repositories and, with discovery, across all your workspaces), shows them in a sidebar, and reopens the Claude Code session behind a PR to fix comments.",
-  "version": "0.1.9",
+  "version": "0.1.16",
   "publisher": "local-dev",
   "license": "UNLICENSED",
   "private": true,
@@ -179,6 +179,42 @@
         "icon": "$(terminal)"
       },
       {
+        "command": "bitbucket-pr.attachComment",
+        "title": "Attach Comment to Claude",
+        "category": "Bitbucket PR",
+        "icon": "$(attach)"
+      },
+      {
+        "command": "bitbucket-pr.detachComment",
+        "title": "Detach Comment from Claude",
+        "category": "Bitbucket PR",
+        "icon": "$(close)"
+      },
+      {
+        "command": "bitbucket-pr.attachAllUnresolved",
+        "title": "Attach All Unresolved Comments to Claude",
+        "category": "Bitbucket PR",
+        "icon": "$(collection)"
+      },
+      {
+        "command": "bitbucket-pr.clearAttachments",
+        "title": "Clear Attached Comments",
+        "category": "Bitbucket PR",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "bitbucket-pr.sendAttachedToClaude",
+        "title": "Send Attached Comments to Claude",
+        "category": "Bitbucket PR",
+        "icon": "$(send)"
+      },
+      {
+        "command": "bitbucket-pr.copyAttachedPrompt",
+        "title": "Copy Attached Comments Prompt",
+        "category": "Bitbucket PR",
+        "icon": "$(copy)"
+      },
+      {
         "command": "bitbucket-pr.showLog",
         "title": "Show Log",
         "category": "Bitbucket PR"
@@ -225,6 +261,30 @@
         {
           "command": "bitbucket-pr.markPrSeen",
           "when": "false"
+        },
+        {
+          "command": "bitbucket-pr.detachComment",
+          "when": "false"
+        },
+        {
+          "command": "bitbucket-pr.attachComment",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.attachAllUnresolved",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.clearAttachments",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.sendAttachedToClaude",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.copyAttachedPrompt",
+          "when": "bitbucketPr.signedIn"
         }
       ],
       "view/title": [
@@ -276,14 +336,24 @@
           "group": "inline@0"
         },
         {
+          "command": "bitbucket-pr.attachComment",
+          "when": "view == bitbucketPr.pullRequests && viewItem == thread",
+          "group": "inline@0"
+        },
+        {
+          "command": "bitbucket-pr.detachComment",
+          "when": "view == bitbucketPr.pullRequests && viewItem == threadAttached",
+          "group": "inline@0"
+        },
+        {
           "command": "bitbucket-pr.openClaudeSession",
           "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
-          "group": "inline@1"
+          "group": "inline@3"
         },
         {
           "command": "bitbucket-pr.markRead",
           "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
-          "group": "inline@2"
+          "group": "inline@4"
         },
         {
           "command": "bitbucket-pr.openInBitbucket",
@@ -309,6 +379,41 @@
           "command": "bitbucket-pr.markRead",
           "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
           "group": "read@1"
+        },
+        {
+          "command": "bitbucket-pr.sendAttachedToClaude",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr.*Attached/",
+          "group": "inline@2"
+        },
+        {
+          "command": "bitbucket-pr.attachComment",
+          "when": "view == bitbucketPr.pullRequests && viewItem == thread",
+          "group": "attachments@1"
+        },
+        {
+          "command": "bitbucket-pr.detachComment",
+          "when": "view == bitbucketPr.pullRequests && viewItem == threadAttached",
+          "group": "attachments@1"
+        },
+        {
+          "command": "bitbucket-pr.attachAllUnresolved",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
+          "group": "attachments@2"
+        },
+        {
+          "command": "bitbucket-pr.sendAttachedToClaude",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
+          "group": "attachments@3"
+        },
+        {
+          "command": "bitbucket-pr.copyAttachedPrompt",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
+          "group": "attachments@4"
+        },
+        {
+          "command": "bitbucket-pr.clearAttachments",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr.*Attached/",
+          "group": "attachments@5"
         }
       ]
     },
@@ -533,7 +638,23 @@
             "Always try the Claude Code extension first, even when the linked folder is not an open workspace folder or the extension is in terminal mode; fall back to a terminal when it cannot be used.",
             "Always use an integrated terminal running `claude --resume`."
           ],
-          "markdownDescription": "Where **Open Claude Code Session** opens the linked session. The Claude Code extension (`anthropic.claude-code`) resumes sessions from the folder open in the window, so in `auto` mode a session linked to a folder outside the workspace opens in a terminal instead. If the extension cannot be used or its command fails, a terminal is used. Machine-scoped so a workspace cannot change it. **Data sent:** nothing beyond what `seedMode` already describes; the comment text goes to the extension's input box (not submitted) instead of a terminal."
+          "markdownDescription": "Where **Open Claude Code Session** opens the linked session. The Claude Code extension (`anthropic.claude-code`) resumes sessions from the folder open in the window, so in `auto` mode a session linked to a folder outside the workspace opens in a terminal instead. If the extension cannot be used or its command fails, a terminal is used. Machine-scoped so a workspace cannot change it. **Data sent:** nothing beyond what `seedMode` already describes; the comment text goes to the extension's input box (not submitted) instead of a terminal. A session that is already open is handled by `alreadyOpenDelivery`."
+        },
+        "bitbucketPr.claude.alreadyOpenDelivery": {
+          "type": "string",
+          "enum": [
+            "mention",
+            "paste",
+            "clipboard"
+          ],
+          "default": "mention",
+          "scope": "machine",
+          "enumDescriptions": [
+            "Focus the open tab, write the comments to a private file in this extension's storage folder and ask Claude Code to @-mention it in the input (Claude Code may ask permission to read a file outside the workspace), and copy the text to the clipboard.",
+            "Focus the open tab, copy the text to the clipboard and ask the editor to paste it into Claude's input. Only works when the input has focus, which cannot be confirmed; paste by hand (Ctrl+V) if the text does not appear.",
+            "Focus the open tab and copy the text to the clipboard only; paste it yourself."
+          ],
+          "markdownDescription": "Claude Code applies the text only to a session that is not open yet. When the linked session is **already open** (editor tab, side bar or restored tab), the tab is focused and the text is handed over this way instead. The text is **always** copied to the clipboard and **never submitted**; delivery into the input cannot be confirmed, so attached comments are kept (the notice offers to clear them). **Data sent:** nothing leaves the machine; with `mention` the comments are written to a file readable only by you in this extension's global storage (`attached-comments`, files older than 7 days are deleted when a new one is written). Machine-scoped."
         },
         "bitbucketPr.claude.seedMode": {
           "type": "string",
@@ -545,18 +666,18 @@
           ],
           "default": "terminalText",
           "enumDescriptions": [
-            "Type the unresolved comments into the Claude Code input without pressing Enter, so you review and submit them (in the Claude Code extension tab the text is placed in its input box).",
+            "Type the unresolved comments into the Claude Code input without pressing Enter, so you review and submit them (in a new Claude Code extension tab the text is placed in its input box; for a session that is already open see `alreadyOpenDelivery`).",
             "Pass the unresolved comments as the initial prompt argument of `claude` (no shell involved). In the Claude Code extension tab this behaves like terminalText.",
             "Copy the unresolved comments to the clipboard; only resume the session (also in the Claude Code extension tab).",
             "Only resume the session."
           ],
-          "markdownDescription": "How unresolved review comments are handed to Claude Code when you open a session. **Data sent:** the comment text goes only to your own Claude Code session, and only after you click Open Claude Code Session."
+          "markdownDescription": "How review comments are handed to Claude Code when you open a session (all unresolved comments, or only the attached ones with **Send Attached Comments to Claude**). **Data sent:** the comment text goes only to your own Claude Code session, and only after you click Open Claude Code Session or Send Attached Comments to Claude. `none` only resumes the session; **Send Attached Comments to Claude** then copies the text to the clipboard instead."
         },
         "bitbucketPr.claude.seedMaxChars": {
           "type": "number",
           "default": 20000,
           "minimum": 1000,
-          "description": "Maximum size of the seeded prompt. Whole threads are omitted beyond this."
+          "description": "Maximum size of the seeded prompt. Whole threads are omitted beyond this; the prompt lists which ones."
         },
         "bitbucketPr.claude.sessionListLimit": {
           "type": "number",
@@ -571,6 +692,11 @@
           "minimum": 0,
           "maximum": 30000,
           "description": "Milliseconds to wait for Claude Code to start before typing the seed text (terminalText mode)."
+        },
+        "bitbucketPr.claude.clearAttachmentsAfterSend": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "After **Send Attached Comments to Claude** has delivered the comments to Claude Code (typed into its input, passed as the prompt argument, placed in a new Claude Code tab, or copied to the clipboard by `seedMode`), detach them. When the session was already open in a tab or terminal, delivery cannot be confirmed: the attachments are kept and the notice offers **Clear attached comments now**. Comments dropped by the `seedMaxChars` cap stay attached. Attachments are local (comment ids only, no text) and are never sent anywhere except into the Claude Code session you start."
         }
       }
     }

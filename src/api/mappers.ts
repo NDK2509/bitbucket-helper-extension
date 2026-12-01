@@ -163,8 +163,15 @@ function mapInline(value: unknown): InlineAnchor | undefined {
   if (!path) {
     return undefined;
   }
-  const line = num(value.to) ?? num(value.from);
-  return line === undefined ? { path } : { path, line };
+  const to = num(value.to);
+  const from = num(value.from);
+  const line = to ?? from;
+  return {
+    path,
+    ...(line !== undefined ? { line } : {}),
+    ...(to !== undefined ? { to } : {}),
+    ...(from !== undefined ? { from } : {}),
+  };
 }
 
 /**

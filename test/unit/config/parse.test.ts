@@ -7,6 +7,7 @@ import {
   parseDiscoveryMode,
   parseNotificationMode,
   parseRepoRef,
+  parseExistingTabDelivery,
   parseOpenInMode,
   parseRefreshMinutes,
   parseRepositories,
@@ -58,6 +59,10 @@ describe('settings parsing', () => {
     expect(parseOpenInMode('weird')).toBe('auto');
     expect(parseOpenInMode('extension')).toBe('extension');
     expect(parseOpenInMode('terminal')).toBe('terminal');
+    expect(parseExistingTabDelivery(undefined)).toBe('mention');
+    expect(parseExistingTabDelivery('weird')).toBe('mention');
+    expect(parseExistingTabDelivery('paste')).toBe('paste');
+    expect(parseExistingTabDelivery('clipboard')).toBe('clipboard');
   });
 });
 

@@ -1,3 +1,4 @@
+import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { CredentialStore } from './auth/credentialStore';
 import { createClaudeExtensionPort } from './claudeExtension/vscodePort';
@@ -18,7 +19,13 @@ export function activate(context: vscode.ExtensionContext): void {
   const settings = new SettingsReader(log);
   const controller = new Controller(context, credentials, settings, log);
   const terminals = new ClaudeTerminals(log);
-  const launchers = { terminals, extension: createClaudeExtensionPort(log) };
+  const launchers = {
+    terminals,
+    extension: createClaudeExtensionPort(
+      log,
+      path.join(context.globalStorageUri.fsPath, 'attached-comments'),
+    ),
+  };
   const tree = new PrTreeProvider();
 
   const treeView = vscode.window.createTreeView('bitbucketPr.pullRequests', {

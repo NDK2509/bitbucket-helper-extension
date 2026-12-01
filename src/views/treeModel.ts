@@ -12,7 +12,7 @@ import { buildThreads } from '../poll/threads';
 import type { CommentThread } from '../poll/threads';
 import { oneLine } from '../util/text';
 import { prStatus, prStatusLines, prStatusReasons } from './prStatus';
-import type { PrStatus } from './prStatus';
+import type { PrStatus, PrStatusInput } from './prStatus';
 
 export type ProblemKind = 'auth' | 'rateLimited' | 'offline' | 'other';
 
@@ -42,6 +42,8 @@ export type TreeNode =
       prKey: string;
       unread: boolean;
       linked: boolean;
+      /** Threads of this PR attached for the next Claude session. */
+      attachedCount: number;
       draft: boolean;
       /** Colour of the status dot; undefined when nothing applies. */
       status?: PrStatus;
@@ -57,6 +59,8 @@ export type TreeNode =
       commentIds: number[];
       unread: boolean;
       resolved: boolean;
+      /** Attached for the next Claude session (the whole thread, replies included). */
+      attached: boolean;
       htmlUrl?: string;
     })
   | (TreeNodeBase & {
@@ -73,6 +77,11 @@ export interface ReadView {
   isCommentUnread(prKey: string, commentId: number): boolean;
 }
 
+/** Which threads are attached to the next Claude session (by root comment id). */
+export interface AttachmentView {
+  isAttached(prKey: string, rootCommentId: number): boolean;
+}
+
 export interface TreeModelInput {
   signedIn: boolean;
   /** At least one explicit repository is watched, or discovery is enabled. */
@@ -86,6 +95,8 @@ export interface TreeModelInput {
   /** Problems with the merge-ready rule settings; shown as one warning row that opens the rule editor. */
   mergeRuleIssues?: string[];
   isLinked: (prKey: string) => boolean;
+  /** Attached threads; omitted means nothing can be attached. */
+  attachments?: AttachmentView;
   /** Title of the linked Claude Code session, when known (manual links made from the picker). */
   linkTitle?: (prKey: string) => string | undefined;
   discovery?: DiscoveryStatus;
@@ -342,7 +353,7 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
   const unreadTotal = unreadComments + (prUnread ? 1 : 0);
   const unresolved = threads.filter((t) => !t.resolved).length;
   const dots = input.statusDotsEnabled !== false;
-  const statusInput = {
+  const statusInput: PrStatusInput = {
     role: snap.role,
     draft: pr.draft,
     review: snap.review,
@@ -354,10 +365,16 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
   };
   const status = dots ? prStatus(statusInput) : undefined;
 
+  const isAttached = (t: CommentThread): boolean =>
+    input.attachments?.isAttached(key, t.root.id) ?? false;
+  const attachedCount = threads.filter(isAttached).length;
+  // An attached thread stays visible even when resolved, so it can be detached.
   const visible = threads.filter(
-    (t) => !input.hideResolved || !t.resolved || threadUnread(t, key, input.read),
+    (t) => !input.hideResolved || !t.resolved || threadUnread(t, key, input.read) || isAttached(t),
   );
-  const children: TreeNode[] = visible.map((t) => buildThreadNode(t, snap, input));
+  // Newest message on top (created_on, descending); ties keep the API order.
+  const newestFirst = [...visible].sort((a, b) => compareNewestFirst(a.root, b.root));
+  const children: TreeNode[] = newestFirst.map((t) => buildThreadNode(t, snap, input));
   if (snap.commentsTruncated) {
     children.push({
       type: 'more',
@@ -377,6 +394,7 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
       ? `${pr.sourceBranch} -> ${pr.destinationBranch}`
       : undefined,
     `${unresolved} unresolved`,
+    attachedCount > 0 ? `${attachedCount} attached` : undefined,
     multiRepo ? `${snap.repo.workspace}/${snap.repo.slug}` : undefined,
     linked ? (linkTitle ? `Claude: ${oneLine(linkTitle, 30)}` : 'session linked') : undefined,
   ].filter((p): p is string => p !== undefined);
@@ -393,11 +411,15 @@ function buildPrNode(snap: PrSnapshot, input: TreeModelInput, multiRepo: boolean
       `${pr.commentCount} comment(s), ${pr.taskCount} open task(s)`,
       pr.draft ? 'Draft' : undefined,
       linkTitle ? `Claude session: ${oneLine(linkTitle, 80)}` : undefined,
+      attachedCount > 0
+        ? `${attachedCount} thread(s) attached for Claude (use "Send attached comments to Claude")`
+        : undefined,
     ]
       .filter((p): p is string => p !== undefined)
       .join('\n'),
     unread: prUnread,
     linked,
+    attachedCount,
     draft: pr.draft,
     ...(status ? { status } : {}),
     ...(dots && snap.mergeRule
@@ -416,18 +438,27 @@ function commentLabel(comment: PullRequestComment): string {
   return `${oneLine(comment.author?.displayName ?? 'unknown', 40)}: ${oneLine(comment.text, 60)}`;
 }
 
+/** Orders comments by `createdOn` descending; an unparsable date sorts last. */
+function compareNewestFirst(a: { createdOn: string }, b: { createdOn: string }): number {
+  const ta = Date.parse(a.createdOn);
+  const tb = Date.parse(b.createdOn);
+  return (Number.isNaN(tb) ? -Infinity : tb) - (Number.isNaN(ta) ? -Infinity : ta) || 0;
+}
+
 function buildThreadNode(thread: CommentThread, snap: PrSnapshot, input: TreeModelInput): TreeNode {
   const { root } = thread;
   const where = root.inline
     ? `${oneLine(root.inline.path, 120)}${root.inline.line !== undefined ? `:${root.inline.line}` : ''}`
     : 'General';
   const unread = threadUnread(thread, snap.key, input.read);
+  const attached = input.attachments?.isAttached(snap.key, root.id) ?? false;
   const parts = [
+    attached ? 'Attached' : undefined,
     unread ? '● new' : undefined,
     where,
     thread.resolved ? 'resolved' : undefined,
   ].filter((p): p is string => p !== undefined);
-  const replies: TreeNode[] = thread.replies.map((reply) => ({
+  const replies: TreeNode[] = [...thread.replies].sort(compareNewestFirst).map((reply) => ({
     type: 'reply',
     id: `reply:${snap.key}:${reply.id}`,
     prKey: snap.key,
@@ -447,7 +478,28 @@ function buildThreadNode(thread: CommentThread, snap: PrSnapshot, input: TreeMod
     tooltip: oneLine(root.text, 500),
     unread,
     resolved: thread.resolved,
+    attached,
     ...(root.htmlUrl ? { htmlUrl: root.htmlUrl } : {}),
     ...(replies.length > 0 ? { children: replies } : {}),
   };
+}
+
+/**
+ * The `viewItem` value menus match on (`when` clauses in package.json):
+ * `pr`, `prLinked`, `prAttached`, `prLinkedAttached` (Linked before Attached), `thread`,
+ * `threadAttached`, `reply`, `group`, `more`. Status rows have none.
+ */
+export function contextValueOf(node: TreeNode): string | undefined {
+  switch (node.type) {
+    case 'pr':
+      return `pr${node.linked ? 'Linked' : ''}${node.attachedCount > 0 ? 'Attached' : ''}`;
+    case 'thread':
+      return node.attached ? 'threadAttached' : 'thread';
+    case 'reply':
+    case 'group':
+    case 'more':
+      return node.type;
+    case 'status':
+      return undefined;
+  }
 }

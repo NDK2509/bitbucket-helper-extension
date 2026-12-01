@@ -1,6 +1,8 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { DiscoveryStatus, RepoSnapshot, SourceReport } from '../../../src/poll/pollEngine';
-import { buildTree } from '../../../src/views/treeModel';
+import { buildTree, contextValueOf } from '../../../src/views/treeModel';
 import type { TreeModelInput, TreeNode } from '../../../src/views/treeModel';
 import { ALICE, ME, makeComment, makePr } from '../helpers';
 
@@ -97,6 +99,76 @@ describe('buildTree status dots', () => {
     const pending = withExtra({ review: 'pending' }, {}, 'reviewer');
     expect(pending).toMatchObject({ status: 'yellow' });
     expect(tooltipFirstLines(pending)).toContain('Yellow dot - awaiting your review');
+  });
+
+  describe('reviewer PR I approved (the #260 screenshot)', () => {
+    const RIKAI = { uuid: '{rikai}', displayName: 'RIKAI.Thoan' };
+    const mineRead = makeComment(1, {
+      author: ME,
+      createdOn: '2026-11-20T09:59:00.000000+00:00',
+      text: 'I have reviewed it, and it works well',
+    });
+    const theirs = (createdOn: string) =>
+      makeComment(2, { author: RIKAI, createdOn, text: 'Looks good. No issues found. Approved' });
+    // Only the other reviewer's comment is unread; mine is read (the store never marks it unread).
+    const onlyTheirsUnread: Partial<TreeModelInput> = {
+      read: { isPrUnread: () => false, isCommentUnread: (_k, id) => id === 2 },
+    };
+    const reviewed = (
+      createdOn: string,
+      review: string | null = 'approved',
+      over = onlyTheirsUnread,
+      role: 'author' | 'reviewer' = 'reviewer',
+    ) => withExtra(review ? { review } : {}, over, role, [mineRead, theirs(createdOn)]);
+
+    it('is green when the other reviewer commented before or after my approval', () => {
+      for (const createdOn of ['2026-11-20T09:00:00+00:00', '2026-11-20T11:00:00+00:00']) {
+        const node = reviewed(createdOn);
+        expect(node).toMatchObject({ status: 'green' });
+        expect(tooltipFirstLines(node)).toContain(
+          'Green dot - you approved; 1 unread comment not counted',
+        );
+        expect((node as { accessibilityLabel: string }).accessibilityLabel).toBe(
+          '#1 PR 1, you approved; 1 unread comment not counted',
+        );
+      }
+    });
+
+    it('is green for a PR that is still unseen', () => {
+      const node = reviewed('2026-11-20T09:00:00+00:00', 'approved', {
+        read: { isPrUnread: () => true, isCommentUnread: (_k, id) => id === 2 },
+      });
+      expect(node).toMatchObject({ status: 'green' });
+    });
+
+    it('keeps the unread comment unread in the tree, the PR description and the counts', () => {
+      const node = reviewed('2026-11-20T09:00:00+00:00');
+      expect(node?.description).toContain('● 1 new');
+      expect(
+        find(node ? [node] : [], (n) => n.type === 'thread' && n.commentIds[0] === 2),
+      ).toMatchObject({ unread: true });
+      expect(
+        find(node ? [node] : [], (n) => n.type === 'thread' && n.commentIds[0] === 1),
+      ).toMatchObject({ unread: false });
+    });
+
+    it('is red for the same unread comment when I only asked for changes', () => {
+      const node = reviewed('2026-11-20T09:00:00+00:00', 'changesRequested');
+      expect(tooltipFirstLines(node)).toContain('Red dot - 1 unread comment');
+    });
+
+    it('is red and explained when my review state is unknown', () => {
+      const node = reviewed('2026-11-20T09:00:00+00:00', null);
+      expect(node).toMatchObject({ status: 'red' });
+      expect(node?.tooltip).toContain('Review status not loaded yet (if you approved');
+      expect(withExtra({}, {}, 'reviewer')?.tooltip).toContain('Review status not loaded yet');
+    });
+
+    it('does not apply to PRs I authored: any unread co-worker comment stays red', () => {
+      const node = reviewed('2026-11-20T09:00:00+00:00', 'approved', onlyTheirsUnread, 'author');
+      expect(node).toMatchObject({ status: 'red' });
+      expect(tooltipFirstLines(node)).toContain('Red dot - 1 unread comment');
+    });
   });
 
   it('marks an unseen PR yellow', () => {
@@ -317,6 +389,26 @@ describe('buildTree', () => {
       threadsIn(withUnreadReply).map((t) => (t.type === 'thread' ? t.commentIds[0] : 0)),
     ).toEqual([1]);
     expect(threadsIn(buildTree(input({ snapshots: snaps, hideResolved: false })))).toHaveLength(2);
+  });
+
+  it('lists threads and replies newest first (created date, descending)', () => {
+    const comments = [
+      makeComment(1, { createdOn: '2026-11-02T10:00:00Z' }),
+      makeComment(2, { createdOn: '2026-11-04T10:00:00Z' }),
+      makeComment(3, { createdOn: '2026-11-03T10:00:00Z' }),
+      makeComment(4, { parentId: 3, createdOn: '2026-11-03T11:00:00Z' }),
+      makeComment(5, { parentId: 3, createdOn: '2026-11-03T12:00:00Z' }),
+    ];
+    const nodes = buildTree(
+      input({ snapshots: [snapshot([{ id: 1, role: 'author', comments }])] }),
+    );
+    const group = nodes.find((x) => x.type === 'group') as TreeNode;
+    const threads = find2(group).filter((x) => x.type === 'thread');
+    expect(threads.map((t) => (t.type === 'thread' ? t.commentIds[0] : 0))).toEqual([2, 3, 1]);
+    const replies = (threads[1]?.children ?? []).map((r) =>
+      r.type === 'reply' ? r.commentIds[0] : 0,
+    );
+    expect(replies).toEqual([5, 4]);
   });
 
   it('renders comment text as plain single-line text', () => {
@@ -543,5 +635,135 @@ describe('buildTree discovery and reviewer-check nodes', () => {
         (n) => n.id === 'status:reviewerChecks',
       ),
     ).toBe(false);
+  });
+});
+
+describe('buildTree comment attachments', () => {
+  const comments = [
+    makeComment(1, { text: 'First', inline: { path: 'a.ts', line: 3 } }),
+    makeComment(2, { text: 'Reply', parentId: 1 }),
+    makeComment(3, { text: 'Second', resolved: true }),
+    makeComment(4, { text: 'Third' }),
+  ];
+  const snapshots = [snapshot([{ id: 1, role: 'author', comments }])];
+  const attachedIds = (...ids: number[]) => ({
+    attachments: { isAttached: (_prKey: string, id: number) => ids.includes(id) },
+  });
+  const pr = (nodes: TreeNode[]) =>
+    find(nodes, (n) => n.type === 'pr') as Extract<TreeNode, { type: 'pr' }>;
+  const thread = (nodes: TreeNode[], root: number) =>
+    find(nodes, (n) => n.id === `thread:ws/repo#1:${root}`) as Extract<
+      TreeNode,
+      { type: 'thread' }
+    >;
+
+  it('marks nothing and offers no attachments without an attachment view', () => {
+    const nodes = buildTree(input({ snapshots }));
+    expect(pr(nodes).attachedCount).toBe(0);
+    expect(pr(nodes).description).not.toContain('attached');
+    expect(thread(nodes, 1).attached).toBe(false);
+    expect(contextValueOf(thread(nodes, 1))).toBe('thread');
+  });
+
+  it('shows the attached count on the PR and an Attached marker on each attached thread', () => {
+    const nodes = buildTree(input({ snapshots, hideResolved: false, ...attachedIds(1, 4) }));
+    expect(pr(nodes).attachedCount).toBe(2);
+    expect(pr(nodes).description).toContain('2 attached');
+    expect(pr(nodes).tooltip).toContain('2 thread(s) attached');
+    expect(thread(nodes, 1).attached).toBe(true);
+    expect(thread(nodes, 1).description).toMatch(/^Attached · /);
+    expect(thread(nodes, 3).attached).toBe(false);
+    expect(thread(nodes, 3).description).not.toContain('Attached');
+  });
+
+  it('counts an attached resolved thread and keeps it visible although resolved threads are hidden', () => {
+    const nodes = buildTree(input({ snapshots, hideResolved: true, ...attachedIds(3) }));
+    expect(thread(nodes, 3)?.resolved).toBe(true);
+    expect(thread(nodes, 3)?.description).toContain('resolved');
+    expect(pr(nodes).attachedCount).toBe(1);
+    const without = buildTree(input({ snapshots, hideResolved: true }));
+    expect(thread(without, 3)).toBeUndefined();
+  });
+
+  it('ignores attached ids that match no thread (stale)', () => {
+    const nodes = buildTree(input({ snapshots, ...attachedIds(999, 2) })); // 2 is a reply
+    expect(pr(nodes).attachedCount).toBe(0);
+  });
+
+  it('derives the context values the menus match on', () => {
+    const nodes = buildTree(
+      input({ snapshots, isLinked: () => true, hideResolved: false, ...attachedIds(1) }),
+    );
+    expect(contextValueOf(pr(nodes))).toBe('prLinkedAttached');
+    expect(contextValueOf(thread(nodes, 1))).toBe('threadAttached');
+    expect(contextValueOf(thread(nodes, 4))).toBe('thread');
+    const reply = find(nodes, (n) => n.type === 'reply');
+    expect(contextValueOf(reply as TreeNode)).toBe('reply');
+    const plain = buildTree(input({ snapshots }));
+    expect(contextValueOf(pr(plain))).toBe('pr');
+    expect(contextValueOf(pr(buildTree(input({ snapshots, isLinked: () => true }))))).toBe(
+      'prLinked',
+    );
+    expect(contextValueOf(pr(buildTree(input({ snapshots, ...attachedIds(4) }))))).toBe(
+      'prAttached',
+    );
+    expect(contextValueOf(find(plain, (n) => n.type === 'group') as TreeNode)).toBe('group');
+    const loading = buildTree(input({ polledOnce: false }));
+    expect(contextValueOf(loading[0] as TreeNode)).toBeUndefined();
+  });
+
+  it('keeps the menu `when` regexes consistent with the context values', () => {
+    const menus = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../../../package.json'), 'utf8'),
+    ).contributes.menus['view/item/context'] as { command: string; when: string }[];
+    const values = [
+      'pr',
+      'prLinked',
+      'prAttached',
+      'prLinkedAttached',
+      'thread',
+      'threadAttached',
+      'reply',
+    ];
+    const matches = (command: string, value: string): boolean =>
+      menus
+        .filter((m) => m.command === command)
+        .some((m) => {
+          const when = m.when.replace('view == bitbucketPr.pullRequests && ', '');
+          const equals = /^viewItem == (\w+)$/.exec(when);
+          if (equals) {
+            return equals[1] === value;
+          }
+          const regex = /^viewItem =~ \/(.+)\/$/.exec(when);
+          return regex ? new RegExp(regex[1] as string).test(value) : false;
+        });
+    const where = (command: string) => values.filter((v) => matches(command, v));
+    expect(where('bitbucket-pr.attachComment')).toEqual(['thread']);
+    expect(where('bitbucket-pr.detachComment')).toEqual(['threadAttached']);
+    expect(where('bitbucket-pr.clearAttachments')).toEqual(['prAttached', 'prLinkedAttached']);
+    expect(where('bitbucket-pr.sendAttachedToClaude')).toEqual([
+      'pr',
+      'prLinked',
+      'prAttached',
+      'prLinkedAttached',
+    ]);
+    expect(where('bitbucket-pr.attachAllUnresolved')).toEqual([
+      'pr',
+      'prLinked',
+      'prAttached',
+      'prLinkedAttached',
+    ]);
+    const inlineSend = menus.find(
+      (m) => m.command === 'bitbucket-pr.sendAttachedToClaude' && m.when.includes('Attached'),
+    );
+    expect(inlineSend).toBeDefined();
+    // the existing link/unlink and session menus keep matching every PR variant
+    expect(where('bitbucket-pr.unlinkSession')).toEqual(['prLinked', 'prLinkedAttached']);
+    expect(where('bitbucket-pr.linkSession')).toEqual([
+      'pr',
+      'prLinked',
+      'prAttached',
+      'prLinkedAttached',
+    ]);
   });
 });

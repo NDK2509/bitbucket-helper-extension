@@ -19,6 +19,8 @@ import {
 } from '../../../src/poll/pollEngine';
 import type { PollConfig, PollSource } from '../../../src/poll/pollEngine';
 import { StateStore } from '../../../src/state/stateStore';
+import { buildTree } from '../../../src/views/treeModel';
+import type { TreeNode } from '../../../src/views/treeModel';
 import { ALICE, FakeMemento, ME, makeComment, makePr, testLogger } from '../helpers';
 
 const REPO: RepoRef = { workspace: 'ws', slug: 'repo' };
@@ -1302,5 +1304,140 @@ describe('PollEngine conflict checks', () => {
     await engine.pollOnce();
     expect(conflictCalls()).toHaveLength(total);
     expect(engine.getSnapshots()[0]?.prs.every((p) => p.conflict === 'clean')).toBe(true);
+  });
+});
+
+describe('PollEngine: green when I approved (screenshot scenario #260, end to end)', () => {
+  const RIKAI = { uuid: '{rikai}', displayName: 'RIKAI.Thoan' };
+  let clock: Date;
+  let store: StateStore;
+  let engine: PollEngine;
+
+  const participant = (user: typeof ME, approved = true) => ({
+    user,
+    approved,
+    changesRequested: false,
+    isReviewer: true,
+  });
+  /** The list payload: reviewers but no participants (lists omit them), so a lookup is needed. */
+  const listed = (updatedOn: string, commentCount = 0) =>
+    makePr(260, { author: ALICE, reviewers: [ME, RIKAI], updatedOn, commentCount });
+  /** What Bitbucket answers (the PR by id) when the poll looks it up. */
+  const serve = (updatedOn: string, commentCount: number, myApproval = true): void => {
+    source.prs.set('ws/repo', [listed(updatedOn, commentCount)]);
+    source.details.set(
+      'ws/repo#260',
+      makePr(260, {
+        author: ALICE,
+        reviewers: [ME, RIKAI],
+        participants: [participant(RIKAI), participant(ME, myApproval)],
+        updatedOn,
+        commentCount,
+      }),
+    );
+  };
+  const myComment = makeComment(1, { author: ME, createdOn: '2026-11-20T09:59:00+00:00' });
+  const theirComment = (createdOn: string) =>
+    makeComment(2, { author: RIKAI, createdOn, text: 'Looks good. No issues found. Approved' });
+
+  beforeEach(() => {
+    clock = new Date('2026-11-20T08:00:00Z');
+    store = new StateStore(memento, testLogger);
+    engine = new PollEngine(
+      source,
+      store,
+      () => config,
+      testLogger,
+      new WorkspaceDirectory(lister, memento, testLogger),
+      () => clock,
+    );
+  });
+
+  /** Poll 1 baselines the PR without comments; poll 2 brings the two comments of the screenshot. */
+  async function pollWithComments(
+    theirCreatedOn: string,
+  ): Promise<{ node: Extract<TreeNode, { type: 'pr' }>; lines: string[] }> {
+    serve('2026-11-20T08:00:00Z', 0);
+    await engine.pollOnce();
+    clock = new Date('2026-11-20T11:30:00Z');
+    serve('2026-11-20T11:00:00Z', 2);
+    source.comments.set('ws/repo#260', [myComment, theirComment(theirCreatedOn)]);
+    await engine.pollOnce();
+    const tree = buildTree({
+      signedIn: true,
+      hasSources: true,
+      polledOnce: true,
+      snapshots: engine.getSnapshots(),
+      read: store,
+      hideResolved: false,
+      isLinked: () => false,
+    });
+    const node = tree
+      .flatMap((n) => n.children ?? [])
+      .find((n): n is Extract<TreeNode, { type: 'pr' }> => n.type === 'pr');
+    if (!node) {
+      throw new Error('no PR node');
+    }
+    return { node, lines: (node.tooltip ?? '').split('\n') };
+  }
+
+  it('looks up my approval for the reviewer PR and finds it approved', async () => {
+    serve('2026-11-01T00:00:00Z', 0);
+    await engine.pollOnce();
+    expect(source.calls).toContain('detail:ws/repo#260');
+    expect(engine.getSnapshots()[0]?.prs[0]).toMatchObject({
+      role: 'reviewer',
+      review: 'approved',
+    });
+  });
+
+  it.each([
+    ['before my approval', '2026-11-20T09:00:00+00:00'],
+    ['after my approval', '2026-11-20T10:30:00+00:00'],
+  ])('is green when the other reviewer commented %s', async (_label, createdOn) => {
+    const { node, lines } = await pollWithComments(createdOn);
+    expect(store.isCommentUnread('ws/repo#260', 2)).toBe(true); // still unread
+    expect(store.isCommentUnread('ws/repo#260', 1)).toBe(false); // mine is never unread
+    expect(store.unreadTotal(['ws/repo#260'])).toBe(1); // badge count unchanged
+    expect(node.status).toBe('green');
+    expect(lines).toContain('Green dot - you approved; 1 unread comment not counted');
+  });
+
+  it('still reports the comment as new activity (notifications are unchanged)', async () => {
+    serve('2026-11-20T08:00:00Z', 0);
+    await engine.pollOnce();
+    serve('2026-11-20T11:00:00Z', 2);
+    source.comments.set('ws/repo#260', [myComment, theirComment('2026-11-20T10:30:00+00:00')]);
+    const result = await engine.pollOnce();
+    expect(result.activity.newComments).toEqual([{ prKey: 'ws/repo#260', commentId: 2 }]);
+  });
+
+  it('reads my state as pending when I have not approved (so no green)', async () => {
+    serve('2026-11-20T08:00:00Z', 0, false);
+    await engine.pollOnce();
+    serve('2026-11-20T11:00:00Z', 2, false);
+    source.comments.set('ws/repo#260', [theirComment('2026-11-20T09:00:00+00:00')]);
+    await engine.pollOnce();
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBe('pending');
+  });
+
+  it('shows a reviewer PR whose lookup failed with unknown review state (never green)', async () => {
+    source.prs.set('ws/repo', [listed('2026-11-20T08:00:00Z')]);
+    vi.spyOn(source, 'getPullRequest').mockRejectedValue(new ApiError('notFound', 'gone', 404));
+    await engine.pollOnce();
+    const snap = engine.getSnapshots()[0]?.prs[0];
+    expect(snap).toMatchObject({ role: 'reviewer' });
+    expect(snap?.review).toBeUndefined();
+  });
+
+  it('turns my approval unknown (never green) once refreshes kept failing', async () => {
+    serve('2026-11-20T08:00:00Z', 0);
+    await engine.pollOnce();
+    vi.spyOn(source, 'getPullRequest').mockRejectedValue(new ApiError('forbidden', 'no', 403));
+    for (let i = 0; i < STALE_ANSWER_INTERVALS; i += 1) {
+      clock = new Date(clock.getTime() + REFRESH_MS + 1);
+      await engine.pollOnce();
+    }
+    expect(engine.getSnapshots()[0]?.prs[0]?.review).toBeUndefined();
   });
 });

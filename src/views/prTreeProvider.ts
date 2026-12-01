@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { StatusDotStyle } from '../config/parse';
 import type { PrStatus } from './prStatus';
+import { contextValueOf } from './treeModel';
 import type { TreeNode } from './treeModel';
 
 /**
@@ -74,6 +75,7 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
         : vscode.TreeItemCollapsibleState.None;
     const item = new vscode.TreeItem(node.label, collapsible);
     item.id = node.id;
+    item.contextValue = contextValueOf(node);
     if (node.description) {
       item.description = node.description;
     }
@@ -93,7 +95,6 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
         break;
       case 'group':
         item.iconPath = new vscode.ThemeIcon(node.role === 'author' ? 'account' : 'eye');
-        item.contextValue = 'group';
         break;
       case 'pr':
         // A status dot replaces the PR icon (draft state stays in the tooltip); its meaning
@@ -102,7 +103,6 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
           ? statusIcon(node.status, this.dotStyle)
           : new vscode.ThemeIcon(node.draft ? 'git-pull-request-draft' : 'git-pull-request');
         item.accessibilityInformation = { label: node.accessibilityLabel };
-        item.contextValue = node.linked ? 'prLinked' : 'pr';
         item.command = {
           command: 'bitbucket-pr.markPrSeen',
           title: 'Mark as seen',
@@ -110,13 +110,15 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
         };
         break;
       case 'thread':
-        item.iconPath = node.resolved
-          ? new vscode.ThemeIcon('check', new vscode.ThemeColor('disabledForeground'))
-          : new vscode.ThemeIcon(
-              'comment',
-              node.unread ? new vscode.ThemeColor('charts.blue') : undefined,
-            );
-        item.contextValue = 'thread';
+        // A paperclip marks an attached thread; "resolved" and "new" stay in the description.
+        item.iconPath = node.attached
+          ? new vscode.ThemeIcon('attach', new vscode.ThemeColor('charts.blue'))
+          : node.resolved
+            ? new vscode.ThemeIcon('check', new vscode.ThemeColor('disabledForeground'))
+            : new vscode.ThemeIcon(
+                'comment',
+                node.unread ? new vscode.ThemeColor('charts.blue') : undefined,
+              );
         item.command = {
           command: 'bitbucket-pr.markRead',
           title: 'Mark as read',
@@ -128,7 +130,6 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
           'comment',
           node.unread ? new vscode.ThemeColor('charts.blue') : undefined,
         );
-        item.contextValue = 'reply';
         item.command = {
           command: 'bitbucket-pr.markRead',
           title: 'Mark as read',
@@ -137,7 +138,6 @@ export class PrTreeProvider implements vscode.TreeDataProvider<TreeNode>, vscode
         break;
       case 'more':
         item.iconPath = new vscode.ThemeIcon('ellipsis');
-        item.contextValue = 'more';
         break;
     }
     return item;

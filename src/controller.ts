@@ -14,6 +14,7 @@ import { PollEngine } from './poll/pollEngine';
 import { PollScheduler } from './poll/scheduler';
 import type { PollOutcome } from './poll/scheduler';
 import { mergeReadyMessage, mergeReadyNotificationsOn, summarizeActivity } from './poll/summary';
+import { AttachmentStore, liveViewOf } from './session/attachments';
 import { LinkStore, resolveSessionLink } from './session/link';
 import { StateStore } from './state/stateStore';
 import type { NewActivity } from './state/types';
@@ -34,6 +35,8 @@ export class Controller implements vscode.Disposable {
   readonly engine: PollEngine;
   readonly store: StateStore;
   readonly links: LinkStore;
+  /** Threads attached for the next Claude session (ids only, persisted in globalState). */
+  readonly attachments: AttachmentStore;
   private readonly scheduler: PollScheduler;
   private readonly notices: DiscoveryNotices;
   private readonly changed = new vscode.EventEmitter<void>();
@@ -53,6 +56,7 @@ export class Controller implements vscode.Disposable {
   ) {
     this.store = new StateStore(context.globalState, log);
     this.links = new LinkStore(context.globalState);
+    this.attachments = new AttachmentStore(context.globalState);
     this.client = new BitbucketClient({ getAuthorization: () => credentials.getAuthorization() });
     this.notices = new DiscoveryNotices(context.globalState);
     this.engine = new PollEngine(
@@ -208,6 +212,9 @@ export class Controller implements vscode.Disposable {
       statusDotsEnabled: settings.statusDots.enabled,
       mergeRuleIssues: this.mergeRuleIssues(settings),
       isLinked: (prKey) => this.hasLink(prKey),
+      attachments: {
+        isAttached: (prKey, rootCommentId) => this.attachments.has(prKey, rootCommentId),
+      },
       linkTitle: (prKey) => this.links.get(prKey)?.title,
       ...(this.problem ? { problem: this.problem } : {}),
       ...(this.lastUpdated ? { lastUpdated: this.lastUpdated } : {}),
@@ -250,6 +257,7 @@ export class Controller implements vscode.Disposable {
       this.problem = undefined;
       this.authToastShown = false;
       this.lastUpdated = new Date();
+      await this.attachments.prune(liveViewOf(this.engine.getSnapshots()));
       await this.updateContextKeys();
       this.changed.fire();
       this.notify(result.activity);

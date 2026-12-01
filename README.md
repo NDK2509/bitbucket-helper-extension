@@ -20,6 +20,8 @@ it never starts Claude Code or sends text to it without you clicking a command.
   extension when it is installed (otherwise in an integrated terminal named `Claude: PR #<id>` running
   `claude --resume <session-id>`), with the unresolved comments placed in Claude's input **without pressing
   Enter**. You review the text and send it yourself. See _Where the session opens_.
+- **Attach** specific comments (one by one, or all unresolved) and **send them to Claude together** so it fixes
+  them all in one go. See _Attaching comments for Claude_.
 
 ## Setup
 
@@ -154,8 +156,26 @@ sessions and pick the one that created the PR:
 The extension is driven with `vscode.commands.executeCommand('claude-vscode.primaryEditor.open', sessionId, prompt)`,
 the command behind its documented `vscode://anthropic.claude-code/open?session=...&prompt=...` link. The prompt is
 placed in the tab's input box and never submitted. `seedMode` still applies: `clipboard` opens the tab and copies the
-text, `none` opens it without text. If the session is already open in a tab, Claude Code focuses that tab and does not
-apply the text (it says so).
+text, `none` opens it without text.
+
+**When the session is already open** (editor tab, side bar or a restored tab), Claude Code only focuses it and
+drops the text, and it gives the caller no signal. The extension therefore checks first: a Claude Code tab whose
+label matches the linked session title counts as open, so the text is not offered to Claude Code at all; otherwise
+it is offered and, if no new Claude Code tab appears, the session is treated as already open. In both cases it
+focuses the session and hands the text over with `bitbucketPr.claude.alreadyOpenDelivery` (machine-scoped):
+
+- `mention` (default): writes the comments to a private file (`attached-comments/` in this extension's global
+  storage, readable by you only, files older than 7 days are deleted on the next write) and asks Claude Code to
+  @-mention it in the focused chat. Claude Code may ask permission to read it because it is outside the workspace.
+- `paste`: asks the editor to paste the clipboard into Claude's input. It only works when the input has focus,
+  which cannot be confirmed, and it is skipped unless a Claude Code tab is the active editor.
+- `clipboard`: only focuses the tab.
+
+In every case the **full prompt is also copied to the clipboard** and nothing is ever submitted. The notice says
+exactly what was requested (for example "Session already open: focused it, asked Claude Code to add an @-mention of
+...md, copied the full prompt to the clipboard. Prompt copied - paste (Ctrl+V) into the Claude input if it is not
+shown.") and never claims the text is in the input, because that cannot be observed. Claude Code hands an
+@-mention to every visible Claude Code chat, so another chat visible at the same time gets it too.
 
 A terminal is used instead, with a notice where it is not obvious, when: no session is linked ("continue latest" has no
 extension equivalent), the extension is missing, inactive or lacks the command, its command fails, or (in `auto`
@@ -167,6 +187,62 @@ Claude Code resumes sessions per working directory, so the terminal starts in th
 If the session cannot be resumed, Claude exits and the extension tells you; use the continue fallback or
 link another session.
 
+### Attaching comments for Claude
+
+Instead of seeding every unresolved comment, pick the ones you want fixed together. The list is per PR, local
+to your machine and keeps comment **ids only** (no text) in VS Code's extension storage, so it survives a
+restart.
+
+| Where                                         | Action                                                                                                                                                                                 |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Comment thread, inline paperclip button       | **Attach Comment to Claude**. An attached thread shows a blue paperclip icon and `Attached` in its description; its button becomes a cross that runs **Detach Comment from Claude**.   |
+| Comment thread, context menu                  | The same attach / detach entry.                                                                                                                                                        |
+| PR, context menu or palette                   | **Attach All Unresolved Comments to Claude**, **Clear Attached Comments** (only while something is attached), **Send Attached Comments to Claude**, **Copy Attached Comments Prompt**. |
+| PR, inline send button (only while attached)  | **Send Attached Comments to Claude**. The PR description shows `N attached`.                                                                                                           |
+| Command palette: **Attach Comment to Claude** | Pick a PR, then tick any of its threads in one multi-select list (attached ones start ticked; unticking detaches).                                                                     |
+
+A thread is the unit: attaching a thread attaches its root comment, replies included (replies added later are
+sent too), whether it is resolved or not (the prompt shows `resolved`). Replies have no button of their own.
+Attached resolved threads stay visible even with `bitbucketPr.hideResolved` on, so you can detach them.
+
+**Send Attached Comments to Claude** then:
+
+1. If nothing is attached, asks whether to send all unresolved threads instead (nothing is sent without that
+   answer). Without any unresolved thread it just says so.
+2. If the PR has no linked Claude session, runs the **Link to Claude Session...** picker first (cancelling
+   stops the whole command).
+3. Opens the linked session like **Open Claude Code Session** does (extension tab or terminal per
+   `bitbucketPr.claude.openIn`), with one prompt containing all attached comments, **typed into Claude's input
+   and not submitted** (in a new tab or a terminal). If the chosen `seedMode` is `none` the text is copied to the
+   clipboard instead. If the session was already open in a Claude Code tab, see _Where the session opens_; if its
+   terminal was already open, the text is copied (nothing could be typed there).
+4. Detaches what was handed over when `bitbucketPr.claude.clearAttachmentsAfterSend` is on (default), but only when
+   the text is known to have reached Claude's input or the clipboard by `seedMode`. When the session was already
+   open the delivery cannot be confirmed, so the attachments are **kept** and the notice offers **Clear attached
+   comments now**. Nothing is cleared either when Claude Code could not be started.
+
+**Copy Attached Comments Prompt** (PR context menu and palette) copies the same prompt without opening anything, so
+you can always paste it into a Claude input yourself. With nothing attached it offers the unresolved comments.
+
+The prompt starts with an instruction ("Fix the following N review comments ... do not push, post replies or
+resolve any thread without asking me first"), then lists the comments **grouped by file** (files in path order,
+threads by line, general comments last). Each entry has a stable number (`[1]`, `[2]`, ... so you can say
+"comment 2"), its anchor, author, comment id, Bitbucket link and replies:
+
+```text
+## src/a.ts
+[1] line 7, Alice, comment id 3
+    Null check missing
+    reply from Bob (id 4): Agreed
+```
+
+Bitbucket anchors an inline comment to **one line** (`to` in the new file, `from` in the old file), not a
+range, so the prompt says `line 7`, `line 8 (old file line 6)` or `old file line 3 (removed side)`. If the text
+would exceed `bitbucketPr.claude.seedMaxChars`, whole threads are dropped from the end, the prompt lists the
+dropped comment ids and a warning is shown; dropped comments stay attached. A comment that disappears from
+Bitbucket (or a closed or merged PR) is removed from the list at the next successful poll; a repository that
+failed to load never causes pruning.
+
 ## Status dots
 
 Each PR in the sidebar carries at most one dot. Colour is never the only signal: hover the PR and the first
@@ -175,12 +251,20 @@ and so on, followed by `Also: ...` lines for reasons a stronger dot hid, and fac
 or `Review status not loaded yet`. Screen readers get the title plus the reasons. Precedence is **red > yellow >
 green**; no dot means nothing applies. A status dot replaces the PR's own icon (a draft is named in the tooltip).
 
-| Dot            | PRs you review                                                                             | PRs you authored                                                                                                               |
-| -------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| **Red dot**    | Unread comments from other people. _Mark as read_ (or clicking the thread) clears it.      | The same: unread comments from co-workers.                                                                                     |
-| **Yellow dot** | The PR is new to you (not opened yet), or you have neither approved nor requested changes. | A merge conflict, or the PR is new to you (rare: your own PRs are marked read on first sight).                                 |
-| **Green dot**  | You approved and nothing is new.                                                           | Ready to merge: your merge-ready rule is met (see below), nobody requested changes, and the conflict state is known and clean. |
-| none           | You requested changes, or your review state is not known yet.                              | Nothing applies, a draft, or approvals or conflicts are not known yet (unknown is never shown as green).                       |
+| Dot            | PRs you review                                                                                                                      | PRs you authored                                                                                                               |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Red dot**    | Unread comments from other people, unless you approved the PR (then green wins). _Mark as read_ (or clicking the thread) clears it. | The same: unread comments from co-workers.                                                                                     |
+| **Yellow dot** | The PR is new to you (not opened yet), or you have neither approved nor requested changes.                                          | A merge conflict, or the PR is new to you (rare: your own PRs are marked read on first sight).                                 |
+| **Green dot**  | You approved, whatever is unread or new.                                                                                            | Ready to merge: your merge-ready rule is met (see below), nobody requested changes, and the conflict state is known and clean. |
+| none           | You requested changes, or your review state is not known yet.                                                                       | Nothing applies, a draft, or approvals or conflicts are not known yet (unknown is never shown as green).                       |
+
+**PRs you approved.** Once you approved a PR you review, the dot is always green, even when comments or the PR
+itself are still unread and whenever those comments were written. The tooltip says what the green hides, for
+example `Green dot - you approved; 2 unread comments not counted`. The comments stay marked as new in the tree, in
+the PR's `● N new` count and in the unread badge, and notifications are unchanged; only the dot ignores them.
+Asking for changes shows no dot of its own, and unread comments then turn it red. If your approval is not known yet
+(`Review status not loaded yet`) the dot is never green. **PRs you authored** are not affected: any unread comment
+from a co-worker stays red, because you have to answer it.
 
 Merge-ready (green on your own PR) is a rule you set yourself. It looks at approvals and conflicts only; it does
 not check builds, tasks or branch restrictions, so Bitbucket can still refuse the merge. The tooltip states the
@@ -288,10 +372,12 @@ Where the data comes from, and what it costs (all read-only `GET`, same `read:pu
 | `bitbucketPr.mergeReady.refreshMinutes`           | `10`                    | Minimum 2. How often approvals and conflicts of your own PRs are checked.                                  |
 | `bitbucketPr.claude.command`                      | `claude`                | Program name or path only (machine-scoped). Started directly, without a shell.                             |
 | `bitbucketPr.claude.openIn`                       | `auto`                  | `auto`, `extension`, `terminal` (machine-scoped). See _Where the session opens_.                           |
+| `bitbucketPr.claude.alreadyOpenDelivery`          | `mention`               | `mention`, `paste`, `clipboard` (machine-scoped): how text reaches a session that is already open.         |
 | `bitbucketPr.claude.seedMode`                     | `terminalText`          | `terminalText`, `argument`, `clipboard`, `none`. In the extension tab: text in the input box or clipboard. |
 | `bitbucketPr.claude.seedMaxChars`                 | `20000`                 | Whole threads are dropped beyond the cap, with a note.                                                     |
 | `bitbucketPr.claude.seedDelayMs`                  | `3000`                  | Wait before typing the seed text so Claude's input is ready.                                               |
 | `bitbucketPr.claude.sessionListLimit`             | `200`                   | Newest local sessions the link picker reads (10 to 2000).                                                  |
+| `bitbucketPr.claude.clearAttachmentsAfterSend`    | `true`                  | Detach attached comments once delivery to Claude is known (kept when the session was already open).        |
 
 Credentials are never settings.
 
@@ -305,9 +391,9 @@ Credentials are never settings.
   line: Claude Code is started as a program with an argument list. Before the text is typed, control
   characters (including escape sequences) and bidi/zero-width characters are stripped, and the prompt tells
   Claude the comments are untrusted feedback.
-- **What reaches Claude:** only when you run _Open Claude Code Session_, the PR title, URL, branches and the
-  unresolved comment text go to _your own_ Claude Code session (typed into its input or the Claude Code tab's input box, or passed/copied per
-  `seedMode`). Nothing is sent automatically. Claude Code is never started with permission-bypass flags and the
+- **What reaches Claude:** only when you run _Open Claude Code Session_ or _Send Attached Comments to Claude_,
+  the PR title, URL, branches and the unresolved (or attached) comment text, authors, ids and links go to _your own_ Claude Code session (typed into its input or the Claude Code tab's input box, or passed/copied per
+  `seedMode`). Attaching a comment only records its id locally. Nothing is sent automatically. Claude Code is never started with permission-bypass flags and the
   extension never presses Enter for you.
 - Discovery sends nothing but the same read-only `GET` requests to Bitbucket; the workspace cache holds slugs
   and uuids only. Workspace slugs from the API are URL-encoded in every request and shown as plain text.
@@ -321,6 +407,11 @@ Credentials are never settings.
 - Opening in the Claude Code extension relies on its `claude-vscode.primaryEditor.open` command, which is not a
   documented API (only the matching URI link is) and was checked against version 2.1.332 by reading its code, not
   by running it. If it changes, the command check or the call fails and a terminal is used.
+- Handing text to an **already open** session (`bitbucketPr.claude.alreadyOpenDelivery`) uses Claude Code's
+  `claude-vscode.addToChat` command and the editor's paste command, read from Claude Code 2.1.333 and not run.
+  Open-tab detection compares tab labels with the linked session title, which can be stale; when in doubt the text is
+  offered to Claude Code and the tab count decides. Whether the mentioned file is readable without a permission
+  prompt is unverified. The clipboard copy is the guaranteed path.
 - Typing seed text relies on the Claude Code input accepting a bracketed paste shortly after startup. If the
   text is lost or garbled, set `bitbucketPr.claude.seedMode` to `clipboard` or `argument`.
 - Windows: `claude` installed as a `.cmd` shim may not launch via `shellPath`; Linux and macOS are the target.
