@@ -1,0 +1,244 @@
+# Bitbucket PR Assistant
+
+Watch Bitbucket Cloud pull requests and review comments from the VS Code sidebar, and jump back into the
+Claude Code session that created a PR to fix its comments.
+
+This is an MVP. It is **read-only against Bitbucket** (it never posts, resolves, approves or merges) and
+it never starts Claude Code or sends text to it without you clicking a command.
+
+## What it does
+
+- Polls Bitbucket Cloud on an interval (default 120 s) for the repositories you list **and**, by default,
+  finds the open pull requests you authored in every workspace you belong to (see _Finding all my pull
+  requests_ below).
+- Shows an Activity Bar view **Bitbucket PRs**: _Authored by me_ and _Reviewing_ groups, each PR with its
+  comment threads (file and line for inline comments, "General" otherwise, replies nested).
+- Marks new PRs and new comments (text marker plus colour), shows an unread badge, and raises one summary
+  notification per poll when the view is not visible.
+- **Open Claude Code Session** on a PR or comment: resumes the linked session as a new tab of the Claude Code
+  extension when it is installed (otherwise in an integrated terminal named `Claude: PR #<id>` running
+  `claude --resume <session-id>`), with the unresolved comments placed in Claude's input **without pressing
+  Enter**. You review the text and send it yourself. See _Where the session opens_.
+
+## Setup
+
+1. Install the extension (`.vsix` via `npm run package`, or press F5 in this repo to try it).
+2. Create an Atlassian API token for Bitbucket with the **minimum read-only scopes**:
+
+   | Scope                        | Needed for                                                                                     |
+   | ---------------------------- | ---------------------------------------------------------------------------------------------- |
+   | `read:user:bitbucket`        | Sign-in check and finding your account (`GET /user`).                                          |
+   | `read:pullrequest:bitbucket` | Listing pull requests and comments.                                                            |
+   | `read:workspace:bitbucket`   | Optional: listing your workspaces so your authored PRs are found automatically (discovery).    |
+   | `read:repository:bitbucket`  | Only if Bitbucket answers 403 for a repository (not yet verified either way; see limitations). |
+
+   Only read scopes are ever needed. Without `read:workspace:bitbucket` the extension tells you once and
+   keeps polling the repositories you listed.
+
+3. Run **Bitbucket PR: Sign In**. Enter your Atlassian account email and the token. Leave the email
+   empty to send the token as a Bearer token instead (Atlassian documents both forms). The credentials are
+   checked with `GET /2.0/user` and stored only in VS Code SecretStorage.
+4. Optional with discovery on: run **Bitbucket PR: Add Repository to Watch** (or edit
+   `bitbucketPr.repositories`) for repositories where you are a reviewer. Repositories found in the
+   workspace's git remotes are offered first; you can also type `workspace/repo_slug`.
+
+If nothing is configured and the workspace has a Bitbucket remote, the extension asks once whether to watch
+it. App passwords are not supported (Atlassian is retiring them).
+
+## Finding all my pull requests
+
+Bitbucket Cloud has no "my pull requests" endpoint, so discovery works per workspace.
+`bitbucketPr.discovery.mode` chooses the sources:
+
+- `explicit`: only `bitbucketPr.repositories`, exactly like earlier versions. No discovery request is made.
+- `auto`: only discovery; `bitbucketPr.repositories` is ignored (not changed or deleted).
+- `both` (default): the listed repositories plus discovery. A PR found by several sources is shown once.
+  Role precedence is Authored by me, then Reviewing.
+
+What discovery covers today:
+
+- **Authored PRs: yes.** Your workspaces are listed once (`GET /user/workspaces`, cached for
+  `bitbucketPr.discovery.repoListTtlHours`, default 24 h; identifiers only) and each poll makes one request
+  per workspace (`GET /workspaces/{workspace}/pullrequests/{your uuid}`) for your open PRs.
+  Comments, unread markers and notifications use the same code path as listed repositories.
+- **Reviewer PRs: only in repositories you list.** Finding every repository where you were added as a reviewer
+  needs one request per repository and is not built yet.
+- PRs in workspaces you are not a member of (for example a fork PR into someone else's repository) are not
+  found by discovery; add that repository to `bitbucketPr.repositories`.
+
+Behaviour to know about:
+
+- **First visit is silent.** The first time a workspace is queried (first run, switching modes, a new
+  workspace) its existing PRs and their comments are marked read; only later PRs and comments are new.
+- **First-run notice.** When discovery finds your workspaces you get one notification with the choices
+  _Choose workspaces_ (opens the settings) and _Use explicit only_. It is shown again only if the workspace
+  count changes by more than 50%.
+- **Missing scope.** If Bitbucket answers 403 for the workspace list, discovery switches itself off for the
+  session, the tree shows "Discovery unavailable: missing scope", and one notification offers _Open token
+  help_ and _Use explicit only_. After adding the scope to a new token, run **Bitbucket PR: Rescan My
+  Workspaces** (or click the status node) to retry without restarting.
+- **Cost.** One request per workspace per poll plus the usual requests for listed repositories and changed
+  PRs. The explicit-only mode never makes discovery requests.
+- **Reviewer role check.** Bitbucket documents that pull request lists leave out the `reviewers` field. For
+  listed repositories the extension therefore asks for each open PR by someone else once (cached until the PR
+  changes, at most 25 per poll) to see whether you are a reviewer. While some are still unchecked the tree says
+  how many. This is based on the API documentation and has not been confirmed against a live account.
+
+## When no pull request shows up
+
+Run **Bitbucket PR: Diagnose** (command palette, or the view's `...` menu). It is read-only and prints to the
+"Bitbucket PR" output channel: the signed-in display name, for each listed repository the result of
+`GET repository` and `GET pullrequests`, the PR count, the role decision per PR, and the workspace slugs your
+token can see. A repository that fails (404 or 403) also shows up as a warning node in the tree and a WARN log
+line with the HTTP status. The workspace slug is the first segment of the repository URL
+(`bitbucket.org/<workspace>/<repo>`), not the workspace display name. Each poll also logs, per source, how many
+PRs were listed and how they were classified (author / reviewer / needs lookup / filtered out).
+A reviewer lookup that fails is retried after 5 minutes rather than remembered as "not a reviewer".
+
+## Linking a PR to a Claude Code session
+
+Resolution order when you open a session (first match wins):
+
+1. **Manual link** - the **Link to Claude Session...** button (link icon) on a PR, its context menu, or the
+   command palette (see below).
+2. **`Claude-Session: <uuid>` marker** in the PR description (optionally `Claude-Cwd: /abs/path`). The
+   directory from a description is only used when it lies inside an open workspace folder.
+3. **`claude --continue`** in the workspace folder, offered with a confirmation when no link exists.
+
+To have Claude Code write the marker when it creates a PR, add this to the repository's `CLAUDE.md`
+(`CLAUDE_CODE_SESSION_ID` is observed in Claude Code's tool shell but is not a documented contract, so check
+that it is set in your version):
+
+```markdown
+When you create a pull request, end the PR description with these two lines:
+
+Claude-Session: $CLAUDE_CODE_SESSION_ID
+Claude-Cwd: <absolute path of the current working directory>
+```
+
+### Link to Claude Session...
+
+Click the link icon on a PR (or run **Bitbucket PR: Link to Claude Session...**) to list your local Claude Code
+sessions and pick the one that created the PR:
+
+- Sessions are read from `~/.claude/projects/*/<session-id>.jsonl` (or `$CLAUDE_CONFIG_DIR/projects`), newest
+  first, up to `bitbucketPr.claude.sessionListLimit` (default 200).
+- Order: sessions whose git branch equals the PR source branch first (marked **branch match**), then sessions
+  run inside an open workspace folder, then the rest by recency. Each row shows the title, the branch and age,
+  and the folder (`~` for home). Typing filters on all three. The folder button in the picker title narrows
+  the list to this workspace plus branch matches.
+- The title is the name you gave the session, else Claude's generated title, else your first prompt (one line,
+  at most 80 characters).
+- **Enter session ID manually...** (last row, always visible) takes a pasted UUID. If that session is known
+  locally its folder is filled in, otherwise you pick the folder.
+- A confirmation dialog then offers **Link** or **Link and open** (which resumes the session right away).
+  The PR node shows `Claude: <title>` and its tooltip the full title. **Unlink Claude Code Session** (context
+  menu on a linked PR) removes a manual link.
+- Only the first and last 128 KB of each transcript are read, on your machine. Nothing is sent anywhere, no
+  session text is logged, and only titles appear in the list. The saved link keeps the session UUID, folder
+  and that title in VS Code's extension storage.
+- The transcript layout is an observed Claude Code detail (checked on 2.1.318), not a documented contract. If
+  it changes, the list may be empty or poorly titled; manual UUID entry keeps working.
+
+### Where the session opens
+
+`bitbucketPr.claude.openIn` (machine-scoped) decides:
+
+- `auto` (default): a new session tab in the official Claude Code extension (`anthropic.claude-code`) when it is
+  installed, active and provides its open command; otherwise an integrated terminal.
+- `extension`: try the extension first even where `auto` would not (see below); fall back to a terminal when it
+  cannot be used.
+- `terminal`: always an integrated terminal.
+
+The extension is driven with `vscode.commands.executeCommand('claude-vscode.primaryEditor.open', sessionId, prompt)`,
+the command behind its documented `vscode://anthropic.claude-code/open?session=...&prompt=...` link. The prompt is
+placed in the tab's input box and never submitted. `seedMode` still applies: `clipboard` opens the tab and copies the
+text, `none` opens it without text. If the session is already open in a tab, Claude Code focuses that tab and does not
+apply the text (it says so).
+
+A terminal is used instead, with a notice where it is not obvious, when: no session is linked ("continue latest" has no
+extension equivalent), the extension is missing, inactive or lacks the command, its command fails, or (in `auto`
+only) the extension is in terminal mode (`claudeCode.useTerminal`) or the linked folder is outside the open
+workspace folders. The extension resumes sessions from the folder open in the window (and, from Claude Code 2.1.300,
+worktrees of its repository), so it would start a fresh conversation for a session that ran elsewhere.
+
+Claude Code resumes sessions per working directory, so the terminal starts in the linked directory.
+If the session cannot be resumed, Claude exits and the extension tells you; use the continue fallback or
+link another session.
+
+## Settings
+
+| Setting                                   | Default                 | Notes                                                                                                      |
+| ----------------------------------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `bitbucketPr.repositories`                | `[]`                    | `workspace/repo_slug` entries. Ignored from workspace settings in untrusted workspaces.                    |
+| `bitbucketPr.discovery.mode`              | `both`                  | `explicit`, `auto`, `both`. See _Finding all my pull requests_. Untrusted workspaces cannot set it.        |
+| `bitbucketPr.discovery.includeWorkspaces` | `[]`                    | Workspace slugs to query; empty means all of yours. Untrusted workspaces cannot set it.                    |
+| `bitbucketPr.discovery.excludeWorkspaces` | `[]`                    | Workspace slugs never queried; wins over include. Untrusted workspaces cannot set it.                      |
+| `bitbucketPr.discovery.repoListTtlHours`  | `24`                    | Cache lifetime of the workspace list (1 to 168). Rescan refreshes it at once.                              |
+| `bitbucketPr.pollIntervalSeconds`         | `120`                   | Minimum 30. A warning appears when interval and repository count would use most of the hourly API budget.  |
+| `bitbucketPr.notifications`               | `all`                   | `all`, `prsOnly`, `commentsOnly`, `off`. One aggregated toast per poll.                                    |
+| `bitbucketPr.hideResolved`                | `true`                  | Resolved threads stay visible while they hold an unread reply.                                             |
+| `bitbucketPr.includeRoles`                | `["author","reviewer"]` | Which PRs to show.                                                                                         |
+| `bitbucketPr.claude.command`              | `claude`                | Program name or path only (machine-scoped). Started directly, without a shell.                             |
+| `bitbucketPr.claude.openIn`               | `auto`                  | `auto`, `extension`, `terminal` (machine-scoped). See _Where the session opens_.                           |
+| `bitbucketPr.claude.seedMode`             | `terminalText`          | `terminalText`, `argument`, `clipboard`, `none`. In the extension tab: text in the input box or clipboard. |
+| `bitbucketPr.claude.seedMaxChars`         | `20000`                 | Whole threads are dropped beyond the cap, with a note.                                                     |
+| `bitbucketPr.claude.seedDelayMs`          | `3000`                  | Wait before typing the seed text so Claude's input is ready.                                               |
+| `bitbucketPr.claude.sessionListLimit`     | `200`                   | Newest local sessions the link picker reads (10 to 2000).                                                  |
+
+Credentials are never settings.
+
+## Privacy and safety
+
+- Network: only `https://api.bitbucket.org/2.0` is contacted, read-only (`GET`). Redirects are not followed
+  and `next` links outside that host are refused, so the token is never sent elsewhere. No telemetry.
+- Logs (Output channel **Bitbucket PR**) contain counts, repository names, status codes and timings, never the
+  token, comment text, titles or code.
+- Comment text is untrusted. It is shown as plain text, never executed and never placed in a shell command
+  line: Claude Code is started as a program with an argument list. Before the text is typed, control
+  characters (including escape sequences) and bidi/zero-width characters are stripped, and the prompt tells
+  Claude the comments are untrusted feedback.
+- **What reaches Claude:** only when you run _Open Claude Code Session_, the PR title, URL, branches and the
+  unresolved comment text go to _your own_ Claude Code session (typed into its input or the Claude Code tab's input box, or passed/copied per
+  `seedMode`). Nothing is sent automatically. Claude Code is never started with permission-bypass flags and the
+  extension never presses Enter for you.
+- Discovery sends nothing but the same read-only `GET` requests to Bitbucket; the workspace cache holds slugs
+  and uuids only. Workspace slugs from the API are URL-encoded in every request and shown as plain text.
+- Untrusted workspaces: workspace-level repository and discovery settings are ignored, git is not run, and no
+  terminal is launched.
+
+## Known limitations
+
+- Several behaviours depend on the live Bitbucket API and Claude Code TUI and were **not verified end to end**
+  in this build (no credentials or interactive session available). See `docs/design/spikes.md`.
+- Opening in the Claude Code extension relies on its `claude-vscode.primaryEditor.open` command, which is not a
+  documented API (only the matching URI link is) and was checked against version 2.1.332 by reading its code, not
+  by running it. If it changes, the command check or the call fails and a terminal is used.
+- Typing seed text relies on the Claude Code input accepting a bracketed paste shortly after startup. If the
+  text is lost or garbled, set `bitbucketPr.claude.seedMode` to `clipboard` or `argument`.
+- Windows: `claude` installed as a `.cmd` shim may not launch via `shellPath`; Linux and macOS are the target.
+- Two VS Code windows each poll (and each runs discovery); Bitbucket allows roughly 1,000 requests per hour per
+  user.
+- Discovery (authored PRs, workspace list, reviewer lookup) is built from Bitbucket's API documentation and
+  unit tests with a mocked API; it has **not been run against a live account**. Unverified: whether list
+  responses really omit `reviewers`, whether the workspace endpoint accepts the URL-encoded uuid and
+  `pagelen=50`, and which rate-limit bucket `/user` and `/workspaces` calls count against. See
+  `docs/design/spikes.md` (S7 to S12).
+- The poll-interval warning counts listed repositories only, not workspaces.
+- After a restart, comments are refetched once per watched PR (the snapshot is not persisted), without
+  re-notifying.
+
+## Development
+
+```
+npm install
+npm run lint && npm run compile && npm test   # all must pass
+npm run build        # bundle to dist/ (used by F5)
+npm run package      # produces a .vsix with vsce
+```
+
+Press F5 (launch configuration **Run Extension**) to start an Extension Development Host.
+Layout: `src/api` (Bitbucket client, no VS Code imports), `src/state`, `src/poll` (engine, sources),
+`src/discovery` (workspace list cache, filters; no VS Code imports), `src/session`
+(link, marker, prompt, launch plan, local session index and ranking; all VS Code free), `src/views`, `src/commands`, `src/terminal`,
+`src/auth`, `src/config`. Design notes are in `docs/design/`.

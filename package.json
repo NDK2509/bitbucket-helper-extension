@@ -1,0 +1,454 @@
+{
+  "name": "bitbucket-pr-assistant",
+  "displayName": "Bitbucket PR Assistant",
+  "description": "Polls Bitbucket Cloud for new pull requests and review comments (in watched repositories and, with discovery, across all your workspaces), shows them in a sidebar, and reopens the Claude Code session behind a PR to fix comments.",
+  "version": "0.1.6",
+  "publisher": "local-dev",
+  "license": "UNLICENSED",
+  "private": true,
+  "engines": {
+    "vscode": "^1.96.0",
+    "node": ">=20"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "keywords": [
+    "bitbucket",
+    "pull request",
+    "code review",
+    "claude code"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "In an untrusted workspace the extension ignores workspace-level repository and discovery settings and never launches Claude Code terminals or runs git.",
+      "restrictedConfigurations": [
+        "bitbucketPr.repositories",
+        "bitbucketPr.discovery.mode",
+        "bitbucketPr.discovery.includeWorkspaces",
+        "bitbucketPr.discovery.excludeWorkspaces"
+      ]
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "bitbucketPr",
+          "title": "Bitbucket PRs",
+          "icon": "media/bitbucket-pr.svg"
+        }
+      ]
+    },
+    "views": {
+      "bitbucketPr": [
+        {
+          "id": "bitbucketPr.pullRequests",
+          "name": "Pull Requests",
+          "icon": "media/bitbucket-pr.svg"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "bitbucketPr.pullRequests",
+        "contents": "Sign in to Bitbucket Cloud to watch your pull requests and review comments.\n[Sign in](command:bitbucket-pr.signIn)\nThe extension needs an Atlassian API token with the read-only scopes read:user:bitbucket and read:pullrequest:bitbucket. Add read:workspace:bitbucket to also find your pull requests in every workspace automatically.",
+        "when": "!bitbucketPr.signedIn"
+      },
+      {
+        "view": "bitbucketPr.pullRequests",
+        "contents": "No repositories are watched yet and automatic discovery is off.\n[Add repository](command:bitbucket-pr.addRepository)\n[Open settings](command:bitbucket-pr.openSettings)",
+        "when": "bitbucketPr.signedIn && !bitbucketPr.hasSources"
+      },
+      {
+        "view": "bitbucketPr.pullRequests",
+        "contents": "No open pull requests where you are the author or a reviewer.\n[Refresh](command:bitbucket-pr.refresh)",
+        "when": "bitbucketPr.signedIn && bitbucketPr.hasSources && bitbucketPr.hasPolled && !bitbucketPr.hasPullRequests"
+      }
+    ],
+    "commands": [
+      {
+        "command": "bitbucket-pr.signIn",
+        "title": "Sign In",
+        "category": "Bitbucket PR",
+        "icon": "$(account)"
+      },
+      {
+        "command": "bitbucket-pr.signOut",
+        "title": "Sign Out",
+        "category": "Bitbucket PR"
+      },
+      {
+        "command": "bitbucket-pr.refresh",
+        "title": "Refresh",
+        "category": "Bitbucket PR",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "bitbucket-pr.addRepository",
+        "title": "Add Repository to Watch",
+        "category": "Bitbucket PR",
+        "icon": "$(add)"
+      },
+      {
+        "command": "bitbucket-pr.openSettings",
+        "title": "Open Settings",
+        "category": "Bitbucket PR",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "bitbucket-pr.discovery.rescan",
+        "title": "Rescan My Workspaces",
+        "category": "Bitbucket PR"
+      },
+      {
+        "command": "bitbucket-pr.markRead",
+        "title": "Mark as Read",
+        "category": "Bitbucket PR",
+        "icon": "$(check)"
+      },
+      {
+        "command": "bitbucket-pr.markAllRead",
+        "title": "Mark All as Read",
+        "category": "Bitbucket PR",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "bitbucket-pr.openInBitbucket",
+        "title": "Open in Bitbucket",
+        "category": "Bitbucket PR",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "bitbucket-pr.linkSession",
+        "title": "Link to Claude Session...",
+        "category": "Bitbucket PR",
+        "icon": "$(link)"
+      },
+      {
+        "command": "bitbucket-pr.unlinkSession",
+        "title": "Unlink Claude Code Session",
+        "category": "Bitbucket PR",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "bitbucket-pr.openClaudeSession",
+        "title": "Open Claude Code Session",
+        "category": "Bitbucket PR",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "bitbucket-pr.showLog",
+        "title": "Show Log",
+        "category": "Bitbucket PR"
+      },
+      {
+        "command": "bitbucket-pr.diagnose",
+        "title": "Diagnose",
+        "category": "Bitbucket PR"
+      },
+      {
+        "command": "bitbucket-pr.markPrSeen",
+        "title": "Mark Pull Request as Seen",
+        "category": "Bitbucket PR"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "bitbucket-pr.signOut",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.signIn",
+          "when": "!bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.refresh",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.discovery.rescan",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.diagnose",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
+          "command": "bitbucket-pr.markPrSeen",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "bitbucket-pr.refresh",
+          "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
+          "group": "navigation@1"
+        },
+        {
+          "command": "bitbucket-pr.markAllRead",
+          "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
+          "group": "navigation@2"
+        },
+        {
+          "command": "bitbucket-pr.addRepository",
+          "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
+          "group": "navigation@3"
+        },
+        {
+          "command": "bitbucket-pr.signOut",
+          "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
+          "group": "overflow@2"
+        },
+        {
+          "command": "bitbucket-pr.discovery.rescan",
+          "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
+          "group": "overflow@1"
+        },
+        {
+          "command": "bitbucket-pr.showLog",
+          "when": "view == bitbucketPr.pullRequests",
+          "group": "overflow@3"
+        },
+        {
+          "command": "bitbucket-pr.diagnose",
+          "when": "view == bitbucketPr.pullRequests && bitbucketPr.signedIn",
+          "group": "overflow@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "bitbucket-pr.linkSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
+          "group": "inline@0"
+        },
+        {
+          "command": "bitbucket-pr.openClaudeSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
+          "group": "inline@1"
+        },
+        {
+          "command": "bitbucket-pr.markRead",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
+          "group": "inline@2"
+        },
+        {
+          "command": "bitbucket-pr.openInBitbucket",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
+          "group": "navigation@1"
+        },
+        {
+          "command": "bitbucket-pr.openClaudeSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
+          "group": "navigation@2"
+        },
+        {
+          "command": "bitbucket-pr.linkSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
+          "group": "session@1"
+        },
+        {
+          "command": "bitbucket-pr.unlinkSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr.*Linked/",
+          "group": "session@2"
+        },
+        {
+          "command": "bitbucket-pr.markRead",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^(pr|thread|reply)/",
+          "group": "read@1"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Bitbucket PR Assistant",
+      "properties": {
+        "bitbucketPr.repositories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$"
+          },
+          "default": [],
+          "scope": "window",
+          "markdownDescription": "Bitbucket Cloud repositories to watch, as `workspace/repo_slug`. Untrusted workspaces cannot set this."
+        },
+        "bitbucketPr.discovery.mode": {
+          "type": "string",
+          "enum": [
+            "explicit",
+            "auto",
+            "both"
+          ],
+          "default": "both",
+          "scope": "window",
+          "enumDescriptions": [
+            "Poll only the repositories in bitbucketPr.repositories. No discovery request is ever made.",
+            "Find pull requests across all your workspaces automatically; bitbucketPr.repositories is ignored (not modified).",
+            "Poll the listed repositories and also discover pull requests across all your workspaces. A pull request found twice is shown once."
+          ],
+          "markdownDescription": "How pull requests are found. **Currently discovery finds the open pull requests you authored** (one request per workspace per poll); pull requests where you are only a reviewer are found only in repositories listed in `bitbucketPr.repositories`. Discovery needs the extra token scope `read:workspace:bitbucket`; without it the extension falls back to the listed repositories. **Data sent:** nothing leaves your machine except read-only requests to Bitbucket Cloud. Untrusted workspaces cannot set this."
+        },
+        "bitbucketPr.discovery.includeWorkspaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "window",
+          "markdownDescription": "Workspace slugs to query during discovery. Empty means all of your workspaces. Ignored when a slug is also in `excludeWorkspaces`. Untrusted workspaces cannot set this."
+        },
+        "bitbucketPr.discovery.excludeWorkspaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "window",
+          "markdownDescription": "Workspace slugs that discovery never queries. Wins over `includeWorkspaces`. Repositories in `bitbucketPr.repositories` are never filtered by this. Untrusted workspaces cannot set this."
+        },
+        "bitbucketPr.discovery.repoListTtlHours": {
+          "type": "number",
+          "default": 24,
+          "minimum": 1,
+          "maximum": 168,
+          "markdownDescription": "Hours to cache your workspace list before asking Bitbucket again. **Bitbucket PR: Rescan My Workspaces** refreshes it immediately."
+        },
+        "bitbucketPr.pollIntervalSeconds": {
+          "type": "number",
+          "default": 120,
+          "minimum": 30,
+          "markdownDescription": "Seconds between polls. Values below 30 are raised to 30. Each poll costs at least one Bitbucket request per watched repository (the API allows about 1,000 requests per hour)."
+        },
+        "bitbucketPr.notifications": {
+          "type": "string",
+          "enum": [
+            "all",
+            "prsOnly",
+            "commentsOnly",
+            "off"
+          ],
+          "default": "all",
+          "markdownDescription": "Which new activity raises one summary notification per poll."
+        },
+        "bitbucketPr.hideResolved": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hide resolved comment threads in the tree (threads with a new unread reply stay visible)."
+        },
+        "bitbucketPr.includeRoles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "author",
+              "reviewer"
+            ]
+          },
+          "default": [
+            "author",
+            "reviewer"
+          ],
+          "uniqueItems": true,
+          "markdownDescription": "Show pull requests where you are the author and/or a reviewer."
+        },
+        "bitbucketPr.claude.command": {
+          "type": "string",
+          "default": "claude",
+          "scope": "machine",
+          "markdownDescription": "Claude Code executable (a program name or path, not a command line). Launched directly without a shell. Machine-scoped so a workspace cannot change it."
+        },
+        "bitbucketPr.claude.openIn": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "extension",
+            "terminal"
+          ],
+          "default": "auto",
+          "scope": "machine",
+          "enumDescriptions": [
+            "Open the session as a new tab in the Claude Code extension when it is installed and usable; otherwise use an integrated terminal.",
+            "Always try the Claude Code extension first, even when the linked folder is not an open workspace folder or the extension is in terminal mode; fall back to a terminal when it cannot be used.",
+            "Always use an integrated terminal running `claude --resume`."
+          ],
+          "markdownDescription": "Where **Open Claude Code Session** opens the linked session. The Claude Code extension (`anthropic.claude-code`) resumes sessions from the folder open in the window, so in `auto` mode a session linked to a folder outside the workspace opens in a terminal instead. If the extension cannot be used or its command fails, a terminal is used. Machine-scoped so a workspace cannot change it. **Data sent:** nothing beyond what `seedMode` already describes; the comment text goes to the extension's input box (not submitted) instead of a terminal."
+        },
+        "bitbucketPr.claude.seedMode": {
+          "type": "string",
+          "enum": [
+            "terminalText",
+            "argument",
+            "clipboard",
+            "none"
+          ],
+          "default": "terminalText",
+          "enumDescriptions": [
+            "Type the unresolved comments into the Claude Code input without pressing Enter, so you review and submit them (in the Claude Code extension tab the text is placed in its input box).",
+            "Pass the unresolved comments as the initial prompt argument of `claude` (no shell involved). In the Claude Code extension tab this behaves like terminalText.",
+            "Copy the unresolved comments to the clipboard; only resume the session (also in the Claude Code extension tab).",
+            "Only resume the session."
+          ],
+          "markdownDescription": "How unresolved review comments are handed to Claude Code when you open a session. **Data sent:** the comment text goes only to your own Claude Code session, and only after you click Open Claude Code Session."
+        },
+        "bitbucketPr.claude.seedMaxChars": {
+          "type": "number",
+          "default": 20000,
+          "minimum": 1000,
+          "description": "Maximum size of the seeded prompt. Whole threads are omitted beyond this."
+        },
+        "bitbucketPr.claude.sessionListLimit": {
+          "type": "number",
+          "default": 200,
+          "minimum": 10,
+          "maximum": 2000,
+          "markdownDescription": "How many of the most recently used local Claude Code sessions **Link to Claude Session** reads. Only the start and end of each transcript file is read, on your machine; nothing is sent anywhere, and only session titles are shown."
+        },
+        "bitbucketPr.claude.seedDelayMs": {
+          "type": "number",
+          "default": 3000,
+          "minimum": 0,
+          "maximum": 30000,
+          "description": "Milliseconds to wait for Claude Code to start before typing the seed text (terminalText mode)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build:prod",
+    "build": "node esbuild.mjs",
+    "build:prod": "node esbuild.mjs --production",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "compile": "npm run typecheck && npm run build",
+    "watch": "node esbuild.mjs --watch",
+    "lint": "eslint .",
+    "format:check": "prettier --check .",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "package": "vsce package --allow-missing-repository --skip-license",
+    "package:vsix": "bash scripts/build-vsix.sh"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "22.20.7",
+    "@types/vscode": "1.96.0",
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.28.2",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.1.9",
+    "prettier": "3.10.1",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}
