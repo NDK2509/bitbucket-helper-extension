@@ -26,7 +26,7 @@ const FILE =
   '/home/me/.config/Code/User/globalStorage/x.local-dev.bb/attached-comments/ws-repo-pr7-20261201T101500Z.md';
 
 interface Calls {
-  opened: { sessionId: string; prompt: string | undefined }[];
+  opened: { sessionId: string | undefined; prompt: string | undefined }[];
   copied: string[];
   probes: number;
   files: { stem: string; text: string }[];

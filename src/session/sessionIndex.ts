@@ -77,7 +77,7 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
   const { signal } = options;
 
   const candidates = await findTranscripts(projectsDir, signal);
-  candidates.sort((a, b) => b.modifiedAt - a.modifiedAt);
+  candidates.sort(byNewest);
   const newest = dedupeById(candidates).slice(0, limit);
 
   const parsed = await mapLimit(newest, PARSE_CONCURRENCY, signal, (file) =>
@@ -88,6 +88,40 @@ export async function listSessions(options: ListSessionsOptions = {}): Promise<S
     totalFound: candidates.length,
     projectsDir,
   };
+}
+
+/** Ids of every transcript that exists now (file names only; nothing is read). */
+export async function snapshotSessionIds(
+  options: Pick<ListSessionsOptions, 'env' | 'homeDir' | 'signal'> = {},
+): Promise<Set<string>> {
+  const projectsDir = path.join(resolveClaudeConfigDir(options.env, options.homeDir), 'projects');
+  const found = await findTranscripts(projectsDir, options.signal);
+  return new Set(found.map((t) => t.id));
+}
+
+/**
+ * Sessions whose transcript is not in `known` and was written at or after `sinceMs`
+ * (milliseconds since the epoch), newest first. Only those few files are parsed, so this is
+ * cheap enough to poll. Never throws for I/O problems.
+ */
+export async function listSessionsSince(
+  known: ReadonlySet<string>,
+  sinceMs: number,
+  options: Pick<ListSessionsOptions, 'env' | 'homeDir' | 'signal'> = {},
+): Promise<SessionSummary[]> {
+  const projectsDir = path.join(resolveClaudeConfigDir(options.env, options.homeDir), 'projects');
+  const found = await findTranscripts(projectsDir, options.signal);
+  const fresh = dedupeById(
+    found.filter((t) => !known.has(t.id) && t.modifiedAt >= sinceMs).sort(byNewest),
+  );
+  const parsed = await mapLimit(fresh, PARSE_CONCURRENCY, options.signal, (file) =>
+    summarizeTranscript(file),
+  );
+  return parsed.filter((s): s is SessionSummary => s !== undefined);
+}
+
+function byNewest(a: Transcript, b: Transcript): number {
+  return b.modifiedAt - a.modifiedAt;
 }
 
 interface Transcript {

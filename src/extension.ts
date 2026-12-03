@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { CredentialStore } from './auth/credentialStore';
 import { createClaudeExtensionPort } from './claudeExtension/vscodePort';
 import { registerCommands } from './commands';
+import { NewSessionWatchers } from './commands/newSessionWatchers';
 import { suggestFromRemoteOnce } from './commands/repos';
 import { SettingsReader } from './config/settings';
 import { Controller } from './controller';
@@ -19,8 +20,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const settings = new SettingsReader(log);
   const controller = new Controller(context, credentials, settings, log);
   const terminals = new ClaudeTerminals(log);
+  const watchers = new NewSessionWatchers(controller, log);
   const launchers = {
     terminals,
+    watchers,
     extension: createClaudeExtensionPort(
       log,
       path.join(context.globalStorageUri.fsPath, 'attached-comments'),
@@ -63,6 +66,7 @@ export function activate(context: vscode.ExtensionContext): void {
     credentials,
     controller,
     terminals,
+    watchers,
     tree,
     treeView,
     controller.onDidChange(render),

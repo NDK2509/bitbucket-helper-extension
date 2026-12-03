@@ -27,6 +27,36 @@ describe('buildLaunchPlan', () => {
     ]);
   });
 
+  it('starts a fresh session with --session-id instead of resuming or continuing', () => {
+    const fresh = '99999999-9999-4999-8999-999999999999';
+    for (const linked of [link, undefined]) {
+      const plan = buildLaunchPlan(input({ link: linked, newSessionId: fresh, seedMode: 'none' }));
+      expect(plan).toEqual({
+        command: 'claude',
+        args: ['--session-id', fresh],
+        cwd: '/work/app',
+      });
+    }
+  });
+
+  it('seeds a new session like a resumed one and keeps the text off the command line', () => {
+    const fresh = '99999999-9999-4999-8999-999999999999';
+    const typed = buildLaunchPlan(input({ newSessionId: fresh }));
+    expect(typed.args).toEqual(['--session-id', fresh]);
+    expect(typed.terminalInput).toBe(`${PASTE_START}${TEXT}${PASTE_END}`);
+    expect(
+      buildLaunchPlan(input({ newSessionId: fresh, seedMode: 'clipboard' })).clipboardText,
+    ).toBe(TEXT);
+  });
+
+  it('refuses a new session id that is not a UUID and never adds permission-bypass flags', () => {
+    expect(() => buildLaunchPlan(input({ newSessionId: '1; rm -rf /' }))).toThrow(/UUID/);
+    const flat = buildLaunchPlan(
+      input({ newSessionId: '99999999-9999-4999-8999-999999999999', seedMode: 'argument' }),
+    ).args.join(' ');
+    expect(flat).not.toMatch(/dangerously|skip-permissions|bypass/i);
+  });
+
   it('terminalText mode wraps text in a bracketed paste and never adds a newline or arguments', () => {
     const plan = buildLaunchPlan(input());
     expect(plan.args).toEqual(['--resume', ID]);

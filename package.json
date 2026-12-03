@@ -2,7 +2,7 @@
   "name": "bitbucket-pr-assistant",
   "displayName": "Bitbucket PR Assistant",
   "description": "Polls Bitbucket Cloud for new pull requests and review comments (in watched repositories and, with discovery, across all your workspaces), shows them in a sidebar, and reopens the Claude Code session behind a PR to fix comments.",
-  "version": "0.1.16",
+  "version": "0.1.18",
   "publisher": "local-dev",
   "license": "UNLICENSED",
   "private": true,
@@ -179,6 +179,12 @@
         "icon": "$(terminal)"
       },
       {
+        "command": "bitbucket-pr.startNewSession",
+        "title": "Start New Claude Session",
+        "category": "Bitbucket PR",
+        "icon": "$(sparkle)"
+      },
+      {
         "command": "bitbucket-pr.attachComment",
         "title": "Attach Comment to Claude",
         "category": "Bitbucket PR",
@@ -267,6 +273,10 @@
           "when": "false"
         },
         {
+          "command": "bitbucket-pr.startNewSession",
+          "when": "bitbucketPr.signedIn"
+        },
+        {
           "command": "bitbucket-pr.attachComment",
           "when": "bitbucketPr.signedIn"
         },
@@ -336,6 +346,11 @@
           "group": "inline@0"
         },
         {
+          "command": "bitbucket-pr.startNewSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr(Attached)?$/",
+          "group": "inline@1"
+        },
+        {
           "command": "bitbucket-pr.attachComment",
           "when": "view == bitbucketPr.pullRequests && viewItem == thread",
           "group": "inline@0"
@@ -369,6 +384,11 @@
           "command": "bitbucket-pr.linkSession",
           "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
           "group": "session@1"
+        },
+        {
+          "command": "bitbucket-pr.startNewSession",
+          "when": "view == bitbucketPr.pullRequests && viewItem =~ /^pr/",
+          "group": "session@0"
         },
         {
           "command": "bitbucket-pr.unlinkSession",
@@ -638,7 +658,7 @@
             "Always try the Claude Code extension first, even when the linked folder is not an open workspace folder or the extension is in terminal mode; fall back to a terminal when it cannot be used.",
             "Always use an integrated terminal running `claude --resume`."
           ],
-          "markdownDescription": "Where **Open Claude Code Session** opens the linked session. The Claude Code extension (`anthropic.claude-code`) resumes sessions from the folder open in the window, so in `auto` mode a session linked to a folder outside the workspace opens in a terminal instead. If the extension cannot be used or its command fails, a terminal is used. Machine-scoped so a workspace cannot change it. **Data sent:** nothing beyond what `seedMode` already describes; the comment text goes to the extension's input box (not submitted) instead of a terminal. A session that is already open is handled by `alreadyOpenDelivery`."
+          "markdownDescription": "Where **Open Claude Code Session** opens the linked session, and where **Start New Claude Session** starts a new one (a new session cannot choose its folder in the extension: it uses the first workspace folder, so `auto` uses a terminal when the pull request's folder is another one). The Claude Code extension (`anthropic.claude-code`) resumes sessions from the folder open in the window, so in `auto` mode a session linked to a folder outside the workspace opens in a terminal instead. If the extension cannot be used or its command fails, a terminal is used. Machine-scoped so a workspace cannot change it. **Data sent:** nothing beyond what `seedMode` already describes; the comment text goes to the extension's input box (not submitted) instead of a terminal. A session that is already open is handled by `alreadyOpenDelivery`."
         },
         "bitbucketPr.claude.alreadyOpenDelivery": {
           "type": "string",
@@ -692,6 +712,11 @@
           "minimum": 0,
           "maximum": 30000,
           "description": "Milliseconds to wait for Claude Code to start before typing the seed text (terminalText mode)."
+        },
+        "bitbucketPr.claude.newSessionAutoLink": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "After **Start New Claude Session** (or the *Start a new Claude session* choices in the link picker and in **Send Attached Comments to Claude**), link the new session to the pull request without asking when that is unambiguous: in a terminal the session id is chosen by this extension, so the link is saved at once; for a Claude Code extension tab the session is only linked automatically when exactly one new session appeared in the pull request's folder on the pull request's branch. In every other case you are asked, with a **Link this session** button. Links are stored locally (session id, folder, title) and nothing is sent anywhere."
         },
         "bitbucketPr.claude.clearAttachmentsAfterSend": {
           "type": "boolean",

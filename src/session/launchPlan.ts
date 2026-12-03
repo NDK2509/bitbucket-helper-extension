@@ -1,4 +1,5 @@
 import type { SessionLink } from './link';
+import { isSessionId } from './marker';
 
 export type SeedMode = 'terminalText' | 'argument' | 'clipboard' | 'none';
 
@@ -19,8 +20,10 @@ export interface LaunchPlan {
 
 export interface LaunchPlanInput {
   command: string;
-  /** Undefined means "continue the most recent session in cwd". */
+  /** Undefined means "continue the most recent session in cwd" (unless `newSessionId` is set). */
   link: SessionLink | undefined;
+  /** Starts a fresh session with this id (`claude --session-id`) instead of resuming; wins over `link`. */
+  newSessionId?: string;
   cwd: string | undefined;
   seedMode: SeedMode;
   /** Already sanitized prompt text, or undefined when there is nothing to seed. */
@@ -33,7 +36,15 @@ export interface LaunchPlanInput {
  * permission-bypass flags are ever added.
  */
 export function buildLaunchPlan(input: LaunchPlanInput): LaunchPlan {
-  const args = input.link ? ['--resume', input.link.sessionId] : ['--continue'];
+  if (input.newSessionId !== undefined && !isSessionId(input.newSessionId)) {
+    throw new Error('A new session needs a valid session UUID.');
+  }
+  const args =
+    input.newSessionId !== undefined
+      ? ['--session-id', input.newSessionId]
+      : input.link
+        ? ['--resume', input.link.sessionId]
+        : ['--continue'];
   const plan: LaunchPlan = { command: input.command, args, cwd: input.cwd };
   const text = input.promptText;
   if (!text) {

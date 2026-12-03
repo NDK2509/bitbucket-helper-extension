@@ -39,9 +39,10 @@ export interface ClaudeExtensionPort {
   probe(): Promise<ExtensionAvailability>;
   /**
    * Opens a session tab, or focuses it when the session is already open (the prompt is then
-   * dropped by Claude Code). Rejects when the command fails.
+   * dropped by Claude Code). Without a session id it opens a new session. Rejects when the
+   * command fails.
    */
-  open(sessionId: string, prompt: string | undefined): Promise<void>;
+  open(sessionId: string | undefined, prompt: string | undefined): Promise<void>;
   copyToClipboard(text: string): Promise<void>;
   /** Labels of the open Claude Code editor tabs. */
   claudeTabLabels(): string[];

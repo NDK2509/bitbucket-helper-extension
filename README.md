@@ -20,6 +20,8 @@ it never starts Claude Code or sends text to it without you clicking a command.
   extension when it is installed (otherwise in an integrated terminal named `Claude: PR #<id>` running
   `claude --resume <session-id>`), with the unresolved comments placed in Claude's input **without pressing
   Enter**. You review the text and send it yourself. See _Where the session opens_.
+- **Start New Claude Session** for a PR that has none, in the folder of its repository, with the PR context and
+  comments typed into Claude's input (never submitted) and the new session linked. See _Start New Claude Session_.
 - **Attach** specific comments (one by one, or all unresolved) and **send them to Claude together** so it fixes
   them all in one go. See _Attaching comments for Claude_.
 
@@ -106,7 +108,9 @@ Resolution order when you open a session (first match wins):
    command palette (see below).
 2. **`Claude-Session: <uuid>` marker** in the PR description (optionally `Claude-Cwd: /abs/path`). The
    directory from a description is only used when it lies inside an open workspace folder.
-3. **`claude --continue`** in the workspace folder, offered with a confirmation when no link exists.
+3. **No link:** **Open Claude Code Session** and **Send Attached Comments to Claude** ask what to do: **Link
+   existing session...**, **Start new session** (see _Start New Claude Session_), or (Open only) continue the most
+   recent session in the workspace folder with `claude --continue`.
 
 To have Claude Code write the marker when it creates a PR, add this to the repository's `CLAUDE.md`
 (`CLAUDE_CODE_SESSION_ID` is observed in Claude Code's tool shell but is not a documented contract, so check
@@ -142,6 +146,51 @@ sessions and pick the one that created the PR:
   and that title in VS Code's extension storage.
 - The transcript layout is an observed Claude Code detail (checked on 2.1.318), not a documented contract. If
   it changes, the list may be empty or poorly titled; manual UUID entry keeps working.
+
+### Start New Claude Session
+
+When a PR has no Claude session yet, start a fresh one for it. It is always user-triggered: nothing is started,
+typed or linked without you clicking, and **nothing is ever submitted** (you press Enter yourself).
+
+Entry points:
+
+- **Bitbucket PR: Start New Claude Session** (command palette, PR context menu, and an inline button on PRs that have
+  no link).
+- The first row of the link picker, **Start a new Claude session for this PR**.
+- **Open Claude Code Session** and **Send Attached Comments to Claude** on a PR without a link offer **Link existing
+  session...** and **Start new session**. Closing the notice cancels.
+
+What happens:
+
+1. If the PR already has a link, a modal asks whether to start anyway and **replace the link** or **keep it**. A link
+   is never replaced silently.
+2. **Folder:** the open workspace folder whose git remote (`git config`, no shell) is this PR's Bitbucket
+   repository is used. With several matching folders, or none, you pick one in a list (or browse for another).
+3. **Branch:** if that folder is on another branch than the PR's source branch you get a modal warning. When it is
+   simple and safe (the tracked files have no uncommitted changes, a remote points at the PR repository, the branch
+   name is ordinary) it offers, after showing the exact commands, `git fetch <remote> <branch>` followed by
+   `git checkout <branch>` (or `git checkout -b <branch> --track <remote>/<branch>`). No force flags, no stash, no
+   reset; an existing local branch is checked out as it is (not updated). Otherwise it only warns and you choose
+   **Start anyway** or cancel. The tree is never changed without that confirmation.
+4. **Text:** the session starts with a short PR context block (title, URL, repository, source -> destination
+   branch, and an instruction to check the checked-out branch and not to post to Bitbucket without asking), followed
+   by the attached comments, or else the unresolved comments, built like every other prompt (same sanitizing, numbering
+   and `bitbucketPr.claude.seedMaxChars` cap, which covers the whole text). With no comments the text ends with
+   `My request: (type it here, for example "Review this pull request")`; replace that line with what you want.
+   The text is typed (or copied) like `seedMode` says, except that `argument` is treated as `terminalText` here
+   (passing it as an argument would submit it) and `none` as `clipboard` (so the session keeps its PR context).
+5. **Where:** per `bitbucketPr.claude.openIn`. `auto` opens a new tab of the Claude Code extension
+   (`claude-vscode.primaryEditor.open` without a session id) when it is usable and the PR's folder is the first
+   workspace folder (the folder the extension starts in; it cannot be told another); otherwise a terminal runs
+   `claude --session-id <fresh uuid>` in the PR's folder, started directly without a shell, with no bypass flags.
+   `extension` uses the extension whenever it can and warns if its folder differs; `terminal` always uses a terminal.
+6. **Link:** in a terminal the session id is chosen by this extension, so the link (title `New session for PR #N`)
+   is saved at once and **Open Claude Code Session** resumes it later. A session is only stored by Claude Code
+   after you send your first message, so resuming before that finds nothing. For an extension tab the id is unknown,
+   so the extension watches Claude Code's transcript directory for up to 10 minutes (reading only file names, and for
+   new files the folder, branch and title). It links silently only when exactly one new session appeared, in the
+   PR's folder, on the PR's source branch (the notice has an **Unlink** button); otherwise it asks, with a **Link this
+   session** button or a list when several appeared. With `bitbucketPr.claude.newSessionAutoLink` off it always asks.
 
 ### Where the session opens
 
@@ -209,8 +258,9 @@ Attached resolved threads stay visible even with `bitbucketPr.hideResolved` on, 
 
 1. If nothing is attached, asks whether to send all unresolved threads instead (nothing is sent without that
    answer). Without any unresolved thread it just says so.
-2. If the PR has no linked Claude session, runs the **Link to Claude Session...** picker first (cancelling
-   stops the whole command).
+2. If the PR has no linked Claude session, offers **Link existing session...** (the link picker) or **Start new
+   session** (see _Start New Claude Session_; the attached comments become its first prompt). Closing the notice
+   or cancelling the picker stops the whole command.
 3. Opens the linked session like **Open Claude Code Session** does (extension tab or terminal per
    `bitbucketPr.claude.openIn`), with one prompt containing all attached comments, **typed into Claude's input
    and not submitted** (in a new tab or a terminal). If the chosen `seedMode` is `none` the text is copied to the
@@ -378,6 +428,7 @@ Where the data comes from, and what it costs (all read-only `GET`, same `read:pu
 | `bitbucketPr.claude.seedDelayMs`                  | `3000`                  | Wait before typing the seed text so Claude's input is ready.                                               |
 | `bitbucketPr.claude.sessionListLimit`             | `200`                   | Newest local sessions the link picker reads (10 to 2000).                                                  |
 | `bitbucketPr.claude.clearAttachmentsAfterSend`    | `true`                  | Detach attached comments once delivery to Claude is known (kept when the session was already open).        |
+| `bitbucketPr.claude.newSessionAutoLink`           | `true`                  | Link a session started from a PR without asking when unambiguous. See _Start New Claude Session_.          |
 
 Credentials are never settings.
 
@@ -391,7 +442,7 @@ Credentials are never settings.
   line: Claude Code is started as a program with an argument list. Before the text is typed, control
   characters (including escape sequences) and bidi/zero-width characters are stripped, and the prompt tells
   Claude the comments are untrusted feedback.
-- **What reaches Claude:** only when you run _Open Claude Code Session_ or _Send Attached Comments to Claude_,
+- **What reaches Claude:** only when you run _Open Claude Code Session_, _Send Attached Comments to Claude_ or _Start New Claude Session_,
   the PR title, URL, branches and the unresolved (or attached) comment text, authors, ids and links go to _your own_ Claude Code session (typed into its input or the Claude Code tab's input box, or passed/copied per
   `seedMode`). Attaching a comment only records its id locally. Nothing is sent automatically. Claude Code is never started with permission-bypass flags and the
   extension never presses Enter for you.
@@ -412,6 +463,13 @@ Credentials are never settings.
   Open-tab detection compares tab labels with the linked session title, which can be stale; when in doubt the text is
   offered to Claude Code and the tab count decides. Whether the mentioned file is readable without a permission
   prompt is unverified. The clipboard copy is the guaranteed path.
+- _Start New Claude Session_: the Claude Code extension's start folder (first workspace folder) was read from its
+  code, not run, and `claude --session-id` was confirmed only through `claude --help` (2.1.335). The transcript
+  watch relies on the observed `~/.claude/projects/<folder>/<uuid>.jsonl` layout; if it changes, nothing is found
+  and you link the session by hand. A session started in a terminal is linked before Claude has stored it; if you
+  close it without sending a message, the link points at a session that does not exist (unlink it).
+  The git commands only run in a trusted workspace and were tested against throw-away repositories, not your remotes
+  (a PR from a fork has its branch in the fork, so the fetch from the PR repository's remote fails and nothing changes).
 - Typing seed text relies on the Claude Code input accepting a bracketed paste shortly after startup. If the
   text is lost or garbled, set `bitbucketPr.claude.seedMode` to `clipboard` or `argument`.
 - Windows: `claude` installed as a `.cmd` shim may not launch via `shellPath`; Linux and macOS are the target.

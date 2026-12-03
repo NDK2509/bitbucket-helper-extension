@@ -15,24 +15,22 @@ import { isSessionId, normalizeSessionId } from '../session/marker';
 import { fallbackNotice, openInClaudeExtension } from '../session/openTarget';
 import type { ClaudeExtensionPort, OpenInMode, OpenResult } from '../session/openTarget';
 import { buildPrompt } from '../session/prompt';
-import type { BuiltPrompt, PromptPr } from '../session/prompt';
+import type { BuiltPrompt } from '../session/prompt';
 import type { SessionSummary } from '../session/sessionIndex';
 import { shortenPath } from '../session/sessionRanking';
 import type { ClaudeTerminals } from '../terminal/claudeTerminals';
 import type { Logger } from '../util/logger';
+import { runNewSession } from './newSession';
+import type { NewSessionWatchers } from './newSessionWatchers';
 import { pickClaudeSession } from './sessionPicker';
+import { promptPr, sessionsAllowed, workspaceFolderPaths } from './sessionSupport';
 import { asNodeArg, resolvePr } from './target';
 
-/** The two ways a linked session can be opened. */
+/** The two ways a session can be opened, and the watcher that links a session started in a tab. */
 export interface SessionLaunchers {
   terminals: ClaudeTerminals;
   extension: ClaudeExtensionPort;
-}
-
-function workspaceFolderPaths(): string[] {
-  return (vscode.workspace.workspaceFolders ?? [])
-    .filter((f) => f.uri.scheme === 'file')
-    .map((f) => f.uri.fsPath);
+  watchers: NewSessionWatchers;
 }
 
 /** Asks which folder a session ran in; undefined when the user cancels. */
@@ -91,23 +89,26 @@ async function chooseSessionById(
   return cwd ? { sessionId, cwd, ...(match ? { title: match.title } : {}) } : undefined;
 }
 
-export type LinkOutcome = 'cancelled' | 'linked' | 'linkedAndOpen';
+export type LinkOutcome = 'cancelled' | 'linked' | 'linkedAndOpen' | 'startNew';
 
 /**
  * Lists local Claude Code sessions (best matches for this PR first) and stores the picked
  * one as the PR's manual link after an explicit confirmation. `offerOpen` adds the
  * "Link and open" choice (it resumes the session straight away, seeded with all unresolved
- * comments), which callers that open the session themselves leave out.
+ * comments), which callers that open the session themselves leave out. `offerNew` adds a
+ * first row that ends the flow with `startNew` (the caller then starts a new session).
  */
 export async function pickAndLinkSession(
   controller: Controller,
   log: Logger,
   snapshot: PrSnapshot,
   offerOpen: boolean,
+  offerNew: boolean,
 ): Promise<LinkOutcome> {
   const picked = await pickClaudeSession(
     {
       title: `Link Claude Code session to PR #${snapshot.pr.id}`,
+      offerNew,
       sourceBranch: snapshot.pr.sourceBranch,
       workspaceFolders: workspaceFolderPaths(),
       limit: controller.currentSettings().claude.sessionListLimit,
@@ -116,6 +117,9 @@ export async function pickAndLinkSession(
   );
   if (!picked) {
     return 'cancelled';
+  }
+  if (picked.kind === 'new') {
+    return 'startNew';
   }
 
   let choice: SessionChoice | undefined;
@@ -165,8 +169,10 @@ export async function linkSession(
   if (!snapshot) {
     return;
   }
-  const outcome = await pickAndLinkSession(controller, log, snapshot, true);
-  if (outcome === 'linkedAndOpen') {
+  const outcome = await pickAndLinkSession(controller, log, snapshot, true, true);
+  if (outcome === 'startNew') {
+    await runNewSession(controller, launchers, log, { snapshot });
+  } else if (outcome === 'linkedAndOpen') {
     await openClaudeSession(controller, launchers, log, { prKey: snapshot.key });
   } else if (outcome === 'linked') {
     void vscode.window.showInformationMessage(
@@ -232,16 +238,9 @@ async function ensureDirectory(cwd: string | undefined): Promise<string | undefi
   return null;
 }
 
-/** True when a session may be launched here (Claude Code is never started in an untrusted workspace). */
-export function sessionsAllowed(): boolean {
-  if (vscode.workspace.isTrusted) {
-    return true;
-  }
-  void vscode.window.showWarningMessage(
-    'Claude Code sessions are not launched in an untrusted workspace.',
-  );
-  return false;
-}
+export const LINK_EXISTING = 'Link existing session...';
+export const START_NEW = 'Start new session';
+const CONTINUE_LATEST = 'Continue latest session in the workspace folder';
 
 /**
  * User-triggered only. Resolves the session (manual link, then description marker, then
@@ -265,15 +264,31 @@ export async function openClaudeSession(
 
   if (!link) {
     const choice = await vscode.window.showInformationMessage(
-      `No Claude Code session is linked to PR #${snapshot.pr.id}. Continue the most recent session in the workspace folder instead?`,
-      'Continue latest session',
-      'Link a session...',
+      `No Claude Code session is linked to PR #${snapshot.pr.id}.`,
+      LINK_EXISTING,
+      START_NEW,
+      CONTINUE_LATEST,
     );
-    if (choice === 'Link a session...') {
+    if (choice === LINK_EXISTING) {
       await linkSession(controller, launchers, log, { prKey: snapshot.key });
       return;
     }
-    if (choice !== 'Continue latest session') {
+    if (choice === START_NEW) {
+      const picked = asNodeArg(arg)?.commentIds;
+      await runNewSession(controller, launchers, log, {
+        snapshot,
+        ...(picked && picked.length > 0
+          ? {
+              handOver: {
+                threads: selectThreads(buildThreads(snapshot.comments), picked),
+                scope: 'selected' as const,
+              },
+            }
+          : {}),
+      });
+      return;
+    }
+    if (choice !== CONTINUE_LATEST) {
       return;
     }
   }
@@ -294,16 +309,6 @@ export async function openClaudeSession(
     subject: `${prompt.includedThreads} ${selected ? 'selected' : 'unresolved'} thread(s)`,
     copyWhenNotTyped: false,
   });
-}
-
-export function promptPr(snapshot: PrSnapshot): PromptPr {
-  return {
-    id: snapshot.pr.id,
-    title: snapshot.pr.title,
-    sourceBranch: snapshot.pr.sourceBranch,
-    destinationBranch: snapshot.pr.destinationBranch,
-    ...(snapshot.pr.htmlUrl ? { url: snapshot.pr.htmlUrl } : {}),
-  };
 }
 
 export interface LaunchRequest {

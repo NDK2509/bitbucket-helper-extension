@@ -7,6 +7,17 @@ export function isInside(child: string, parent: string): boolean {
   return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
 }
 
+/** True when both paths name the same directory (case-insensitive on Windows). */
+export function sameDirectory(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const fold = (value: string): string =>
+    platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+  return fold(a) === fold(b);
+}
+
 /**
  * Picks the terminal working directory. A manual link's cwd was chosen by the user and
  * is used as-is. A directory that only came from a PR description (other people can edit

@@ -381,6 +381,64 @@ describe('package.json manifest consistency', () => {
     }
   });
 
+  it('offers "Start New Claude Session" in the palette, the PR context menu and inline on unlinked PRs only', () => {
+    const id = 'bitbucket-pr.startNewSession';
+    expect(manifest.contributes.commands.find((c) => c.command === id)).toMatchObject({
+      title: 'Start New Claude Session',
+      category: 'Bitbucket PR',
+    });
+    const menus = manifest.contributes.menus;
+    const palette = menus['commandPalette']?.find((e) => e.command === id);
+    expect(palette?.when).toBe('bitbucketPr.signedIn');
+    const entries = (menus['view/item/context'] ?? []).filter((e) => e.command === id);
+    const inline = entries.filter((e) => e.group?.startsWith('inline'));
+    expect(inline).toHaveLength(1);
+    // pr and prAttached only: a PR with a link ("...Linked...") does not get the button
+    expect(inline[0]?.when).toContain('viewItem =~ /^pr(Attached)?$/');
+    const regex = /^pr(Attached)?$/;
+    for (const value of ['pr', 'prAttached']) expect(regex.test(value)).toBe(true);
+    for (const value of ['prLinked', 'prLinkedAttached', 'thread', 'reply']) {
+      expect(regex.test(value)).toBe(false);
+    }
+    const context = entries.filter((e) => !e.group?.startsWith('inline'));
+    expect(context).toHaveLength(1);
+    expect(context[0]?.when).toContain('viewItem =~ /^pr/');
+    // inline buttons of one node type must not share a slot
+    const slots = (menus['view/item/context'] ?? [])
+      .filter((e) => e.group?.startsWith('inline@') && e.when?.includes('viewItem =~ /^pr'))
+      .map((e) => e.group);
+    expect(new Set(slots).size).toBe(slots.length);
+  });
+
+  it('declares newSessionAutoLink (default true), reads it, and offers the new-session choices in the code paths', () => {
+    expect(
+      manifest.contributes.configuration.properties['bitbucketPr.claude.newSessionAutoLink'],
+    ).toMatchObject({ type: 'boolean', default: true });
+    expect(read('src/config/settings.ts')).toContain("'claude.newSessionAutoLink'");
+    expect(read('src/commands/sessionPicker.ts')).toContain(
+      '$(add) Start a new Claude session for this PR',
+    );
+    for (const file of ['src/commands/session.ts', 'src/commands/attachments.ts']) {
+      const source = read(file);
+      expect(source).toContain('LINK_EXISTING');
+      expect(source).toContain('START_NEW');
+    }
+  });
+
+  it('documents starting a new Claude session in the README', () => {
+    const readme = read('README.md').replace(/\s+/g, ' ');
+    for (const text of [
+      'Start New Claude Session',
+      'Start a new Claude session for this PR',
+      'bitbucketPr.claude.newSessionAutoLink',
+      '--session-id',
+      'Link this session',
+      'never submitted',
+    ]) {
+      expect(readme).toContain(text);
+    }
+  });
+
   it('points main at the bundled output', () => {
     expect(manifest.main).toBe('./dist/extension.js');
   });

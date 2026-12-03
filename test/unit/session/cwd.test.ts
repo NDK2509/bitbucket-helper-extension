@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { chooseCwd } from '../../../src/session/cwd';
+import { chooseCwd, sameDirectory } from '../../../src/session/cwd';
 import type { SessionLink } from '../../../src/session/link';
 
 const link = (source: SessionLink['source'], cwd?: string): SessionLink => ({
@@ -30,5 +30,19 @@ describe('chooseCwd', () => {
   it('falls back to the first workspace folder, or undefined without one', () => {
     expect(chooseCwd(undefined, folders)).toBe('/work/app');
     expect(chooseCwd(link('manual'), [])).toBeUndefined();
+  });
+});
+
+describe('sameDirectory', () => {
+  it('ignores trailing separators and dot segments, but not prefixes or parents', () => {
+    expect(sameDirectory('/work/app', '/work/app/', 'linux')).toBe(true);
+    expect(sameDirectory('/work/app', '/work/./app', 'linux')).toBe(true);
+    expect(sameDirectory('/work/app', '/work/app2', 'linux')).toBe(false);
+    expect(sameDirectory('/work/app', '/work', 'linux')).toBe(false);
+  });
+
+  it('is case-sensitive on Linux and case-insensitive on Windows', () => {
+    expect(sameDirectory('/work/App', '/work/app', 'linux')).toBe(false);
+    expect(sameDirectory('/Work/App', '/work/app', 'win32')).toBe(true);
   });
 });

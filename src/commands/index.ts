@@ -14,6 +14,7 @@ import { diagnose } from './diagnose';
 import { markAllRead, markPrSeen, markRead, openInBitbucket } from './prActions';
 import { configureMergeRules } from './mergeRules';
 import { addRepository } from './repos';
+import { startNewSession } from './newSession';
 import { linkSession, openClaudeSession, unlinkSession } from './session';
 import type { SessionLaunchers } from './session';
 
@@ -45,6 +46,9 @@ export function registerCommands({ controller, launchers, log }: CommandDeps): v
     register('bitbucket-pr.unlinkSession', (arg) => unlinkSession(controller, arg)),
     register('bitbucket-pr.openClaudeSession', (arg) =>
       openClaudeSession(controller, launchers, log, arg),
+    ),
+    register('bitbucket-pr.startNewSession', (arg) =>
+      startNewSession(controller, launchers, log, arg),
     ),
     register('bitbucket-pr.attachComment', (arg) => attachComment(controller, arg)),
     register('bitbucket-pr.detachComment', (arg) => detachComment(controller, arg)),

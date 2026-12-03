@@ -65,6 +65,8 @@ export interface Settings {
     sessionListLimit: number;
     /** Clear the attached comments of a PR once they were handed to Claude. */
     clearAttachmentsAfterSend: boolean;
+    /** Link a session started from a PR to that PR without asking when it is unambiguous. */
+    newSessionAutoLink: boolean;
   };
 }
 
@@ -143,6 +145,7 @@ export class SettingsReader {
         seedMaxChars: numberOr(config.get<unknown>('claude.seedMaxChars'), 20000, 1000),
         seedDelayMs: numberOr(config.get<unknown>('claude.seedDelayMs'), 3000, 0, 30000),
         clearAttachmentsAfterSend: config.get<boolean>('claude.clearAttachmentsAfterSend', true),
+        newSessionAutoLink: config.get<boolean>('claude.newSessionAutoLink', true),
         sessionListLimit: Math.floor(
           numberOr(config.get<unknown>('claude.sessionListLimit'), 200, 10, 2000),
         ),

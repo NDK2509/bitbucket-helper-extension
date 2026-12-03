@@ -7,6 +7,8 @@ import {
   TITLE_MAX_CHARS,
   UNTITLED,
   listSessions,
+  listSessionsSince,
+  snapshotSessionIds,
   resolveClaudeConfigDir,
 } from '../../../src/session/sessionIndex';
 
@@ -321,5 +323,69 @@ describe('listSessions: bounds and tolerance', () => {
       signal: controller.signal,
     });
     expect(sessions).toEqual([]);
+  });
+});
+
+describe('snapshotSessionIds and listSessionsSince', () => {
+  const env = () => ({ env: { CLAUDE_CONFIG_DIR: configDir }, homeDir: '/nonexistent' });
+  const NOW = Date.now();
+
+  it('snapshots ids without reading content, ignoring empty and non-session files', async () => {
+    await writeSession(ID_A, lines(user('old')));
+    await writeSession(ID_B, '');
+    await fs.writeFile(path.join(projectsDir, 'notes.jsonl'), 'x');
+    expect([...(await snapshotSessionIds(env()))]).toEqual([ID_A]);
+  });
+
+  it('returns only transcripts that are new since the snapshot, with cwd and branch', async () => {
+    await writeSession(ID_A, lines(user('old')));
+    const known = await snapshotSessionIds(env());
+    await writeSession(
+      ID_B,
+      lines(user('fresh prompt', { cwd: '/work/pr-repo', gitBranch: 'feature/x' })),
+      {
+        project: '-work-pr-repo',
+      },
+    );
+    const found = await listSessionsSince(known, NOW - 60_000, env());
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({
+      id: ID_B,
+      title: 'fresh prompt',
+      cwd: '/work/pr-repo',
+      gitBranch: 'feature/x',
+    });
+  });
+
+  it('skips a known session that was merely resumed (its id is in the snapshot)', async () => {
+    await writeSession(ID_A, lines(user('old')));
+    const known = await snapshotSessionIds(env());
+    await writeSession(ID_A, lines(user('old'), user('more')));
+    expect(await listSessionsSince(known, NOW - 60_000, env())).toEqual([]);
+  });
+
+  it('skips unknown transcripts last written before the launch time', async () => {
+    await writeSession(ID_C, lines(user('ancient')), { mtime: new Date(NOW - 3_600_000) });
+    expect(await listSessionsSince(new Set(), NOW - 60_000, env())).toEqual([]);
+  });
+
+  it('returns several new sessions newest first, and nothing for a missing directory', async () => {
+    await writeSession(ID_A, lines(user('first')), { mtime: new Date(NOW - 5000) });
+    await writeSession(ID_B, lines(user('second')), { mtime: new Date(NOW - 1000) });
+    const found = await listSessionsSince(new Set(), NOW - 60_000, env());
+    expect(found.map((s) => s.id)).toEqual([ID_B, ID_A]);
+    expect(
+      await listSessionsSince(new Set(), 0, {
+        env: { CLAUDE_CONFIG_DIR: path.join(configDir, 'missing') },
+        homeDir: '/nonexistent',
+      }),
+    ).toEqual([]);
+  });
+
+  it('survives a corrupt transcript', async () => {
+    await writeSession(ID_A, 'not json at all\n{broken');
+    const found = await listSessionsSince(new Set(), NOW - 60_000, env());
+    expect(found.map((s) => s.id)).toEqual([ID_A]);
+    expect(found[0]?.title).toBe(UNTITLED);
   });
 });

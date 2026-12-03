@@ -13,13 +13,29 @@ export interface PickerRequest {
   sourceBranch: string;
   workspaceFolders: string[];
   limit: number;
+  /** Adds a first row that starts a new session instead of linking an existing one. */
+  offerNew: boolean;
 }
 
 export type PickerResult =
-  { kind: 'session'; session: SessionSummary } | { kind: 'manual'; known: SessionSummary[] };
+  | { kind: 'session'; session: SessionSummary }
+  | { kind: 'manual'; known: SessionSummary[] }
+  | { kind: 'new' };
 
 type PickerItem = vscode.QuickPickItem &
-  ({ action: 'session'; entry: SessionEntry } | { action: 'manual' } | { action: 'separator' });
+  (
+    | { action: 'session'; entry: SessionEntry }
+    | { action: 'manual' }
+    | { action: 'new' }
+    | { action: 'separator' }
+  );
+
+const NEW_ITEM: PickerItem = {
+  action: 'new',
+  label: '$(add) Start a new Claude session for this PR',
+  description: 'in the folder of the PR repository, with the PR context in its input',
+  alwaysShow: true,
+};
 
 const MANUAL_ITEM: PickerItem = {
   action: 'manual',
@@ -44,7 +60,8 @@ export async function pickClaudeSession(
   pick.matchOnDetail = true;
   pick.ignoreFocusOut = true;
   pick.busy = true;
-  pick.items = [MANUAL_ITEM];
+  const leading: PickerItem[] = request.offerNew ? [NEW_ITEM] : [];
+  pick.items = [...leading, MANUAL_ITEM];
 
   const abort = new AbortController();
   const homeDir = os.homedir();
@@ -72,7 +89,7 @@ export async function pickClaudeSession(
             detail: entry.detail,
           },
     );
-    pick.items = [...items, MANUAL_ITEM];
+    pick.items = [...leading, ...items, MANUAL_ITEM];
   };
 
   if (hasWorkspace) {
@@ -93,6 +110,8 @@ export async function pickClaudeSession(
         result = { kind: 'session', session: selected.entry.ranked.session };
       } else if (selected?.action === 'manual') {
         result = { kind: 'manual', known: ranked.map((r) => r.session) };
+      } else if (selected?.action === 'new') {
+        result = { kind: 'new' };
       }
       if (result) {
         pick.hide();

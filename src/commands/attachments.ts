@@ -9,8 +9,10 @@ import { buildPrompt } from '../session/prompt';
 import type { BuiltPrompt } from '../session/prompt';
 import type { Logger } from '../util/logger';
 import { oneLine } from '../util/text';
-import { launchClaudeSession, pickAndLinkSession, promptPr, sessionsAllowed } from './session';
+import { runNewSession } from './newSession';
+import { LINK_EXISTING, START_NEW, launchClaudeSession, pickAndLinkSession } from './session';
 import type { SessionLaunchers } from './session';
+import { promptPr, sessionsAllowed } from './sessionSupport';
 import { asNodeArg, resolvePr } from './target';
 
 /** The thread a comment node stands for: its root comment id, which is what attachments store. */
@@ -226,9 +228,29 @@ export async function sendAttachedToClaude(
     return;
   }
 
+  const settings = controller.currentSettings().claude;
   let link = resolveSessionLink(controller.links.get(snapshot.key), snapshot.pr.description);
   if (!link) {
-    if ((await pickAndLinkSession(controller, log, snapshot, false)) === 'cancelled') {
+    const choice = await vscode.window.showInformationMessage(
+      `No Claude Code session is linked to PR #${snapshot.pr.id}.`,
+      LINK_EXISTING,
+      START_NEW,
+    );
+    if (choice === START_NEW) {
+      const started = await runNewSession(controller, launchers, log, {
+        snapshot,
+        handOver: chosen,
+      });
+      if (started?.delivered && chosen.scope === 'selected' && settings.clearAttachmentsAfterSend) {
+        await controller.attachments.detach(snapshot.key, started.includedRootIds);
+        await controller.persistAndNotify();
+      }
+      return;
+    }
+    if (choice !== LINK_EXISTING) {
+      return;
+    }
+    if ((await pickAndLinkSession(controller, log, snapshot, false, false)) === 'cancelled') {
       return;
     }
     link = resolveSessionLink(controller.links.get(snapshot.key), snapshot.pr.description);
@@ -237,7 +259,6 @@ export async function sendAttachedToClaude(
     }
   }
 
-  const settings = controller.currentSettings().claude;
   const prompt = buildPrompt(
     promptPr(snapshot),
     chosen.threads,
